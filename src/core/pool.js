@@ -27,6 +27,7 @@ export function emptyQuota() {
     unified5hReset: null,  // ms timestamp
     unified7dReset: null,  // ms timestamp
     unifiedStatus: null,   // allowed | allowed_warning | rejected (BASE 5h/7d axes only — NOT the premium sub-axis)
+    unifiedStatusReset: null,
     // The premium/flagship weekly sub-limit (`unified-7d_oi-*`). Anthropic rejects
     // premium-model requests on this axis while the base 5h/7d budget is fine, so
     // it is tracked apart from unifiedStatus (which gates the whole account).

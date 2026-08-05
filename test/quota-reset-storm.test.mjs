@@ -76,5 +76,17 @@ const sec = (ms) => Math.floor(ms / 1000);
   ok('a real reset transition logs EXACTLY once (no repeat spam)', logs === 1);
   ok('the window is nulled after the transition', am.accounts[0].quota.unified5hReset === null && am.accounts[0].quota.unified5h === null); }
 
+// ── a 5h rejection expires with the 5h window, not the weekly window ───────────
+{ const am = mk();
+  am.accounts[0].quota.unified5h = 0;
+  am.accounts[0].quota.unified7d = 0.55;
+  am.accounts[0].quota.unified5hReset = Date.now() - 1000;
+  am.accounts[0].quota.unified7dReset = Date.now() + 3600_000;
+  am.accounts[0].quota.unifiedStatus = 'rejected';
+  am.accounts[0].quota.unifiedStatusReset = am.accounts[0].quota.unified5hReset;
+  am._sweepAll();
+  ok('a 5h rejection clears when the 5h window resets', am.accounts[0].quota.unifiedStatus === null);
+  ok('a 55% weekly account rejoins the usable pool', am._isUsable(am.accounts[0])); }
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

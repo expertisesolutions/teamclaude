@@ -82,8 +82,16 @@ export function updateQuota(mgr, accountIndex, headers) {
     account.quota.unifiedStatus = (s5 === 'rejected' || s7 === 'rejected')
       ? 'rejected'
       : (s7 || s5); // allowed | allowed_warning from the base axes
+    account.quota.unifiedStatusReset = s7 === 'rejected'
+      ? account.quota.unified7dReset
+      : s5 === 'rejected'
+        ? account.quota.unified5hReset
+        : null;
   } else if (uStatus && !oiStatus) {
     account.quota.unifiedStatus = uStatus; // no sub-axis → top-line is account-wide
+    account.quota.unifiedStatusReset = uStatus === 'rejected'
+      ? (account.quota.unified5hReset || account.quota.unified7dReset)
+      : null;
   }
   // else: a premium request with no explicit base-axis headers — leave account-wide
   // status untouched rather than clobber it from the premium-mirrored top-line.

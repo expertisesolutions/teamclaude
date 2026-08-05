@@ -49,11 +49,16 @@ export function clearExpiredQuotas(mgr, account) {
     q.unified5h = null;
     q.unified5hReset = null;
   }
+  if (q.unifiedStatus === 'rejected' && q.unifiedStatusReset && now >= q.unifiedStatusReset) {
+    q.unifiedStatus = null;
+    q.unifiedStatusReset = null;
+  }
   if (q.unified7d != null && q.unified7dReset && now >= q.unified7dReset) {
     console.log(`[TeamClaude] Account "${account.name}" weekly quota reset`);
     q.unified7d = null;
     q.unified7dReset = null;
     q.unifiedStatus = null;
+    q.unifiedStatusReset = null;
   }
   if (q.resetsAt && now >= new Date(q.resetsAt).getTime()) {
     q.tokensRemaining = null;
