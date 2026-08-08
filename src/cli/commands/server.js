@@ -1,3 +1,4 @@
+import http from 'node:http';
 import { join } from 'node:path';
 import { AccountManager } from '../../account-manager.js';
 import { createProxyServer } from '../../http/server.js';
@@ -275,7 +276,17 @@ export async function serverCommand() {
   // containerized deploy, where a netns-shared inbound DNAT arrives on the
   // network iface (not loopback) so the server must bind 0.0.0.0. Exposure stays
   // private-network-only via the host port map on the netns sidecar.
-  const bindAddr = process.env.TEAMCLAUDE_BIND || '::1';
+  //
+  // netns loopback isolation: TEAMCLAUDE_BIND also accepts a COMMA-SEPARATED list
+  // so the proxy can bind both loopback families at once (e.g. "::1,127.0.0.1").
+  // A rootless pasta sidecar maps the host loopback to 192.0.2.1 inside the serve
+  // netns, so an in-ns client reaching 192.0.2.1:PORT arrives on the 127.0.0.1
+  // listener. The first address is primary (owns the banner + prober); extras are
+  // brought up below sharing the same handler. Backward-compatible: a single value
+  // (default "::1", or "0.0.0.0") parses to a one-element list = today's behavior.
+  const bindAddrs = (process.env.TEAMCLAUDE_BIND || '::1')
+    .split(',').map(s => s.trim()).filter(Boolean);
+  const bindAddr = bindAddrs[0];
   server.listen(port, bindAddr, () => {
     if (tui) {
       tui.start();
@@ -306,6 +317,17 @@ export async function serverCommand() {
     // with the startup warm; unref'd timer so it never keeps the process alive.
     prober.start();
   });
+
+  // netns loopback isolation: bring up the EXTRA addresses from TEAMCLAUDE_BIND
+  // (everything past the primary). Each reuses the primary server's request
+  // handler — one shared requestCounter closure, so reqIds stay unique across
+  // listeners and auth/local detection is identical. A per-listener bind error is
+  // logged, never fatal: a secondary loopback bind must not take down the proxy.
+  for (const addr of bindAddrs.slice(1)) {
+    const extra = http.createServer(server.listeners('request')[0]);
+    extra.on('error', err => console.error(`[TeamClaude] extra listener ${addr}:${port} failed: ${err.message}`));
+    extra.listen(port, addr, () => console.log(`  Also listening on ${addr}:${port}`));
+  }
 
   // D-2236: process-level safety net. The per-request handler (server.js) catches
   // throws on the request path, but a throw OUTSIDE it — the startup warmer, the
