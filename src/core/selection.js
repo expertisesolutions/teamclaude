@@ -77,8 +77,8 @@ export function paceScore(mgr, account) {
 // Then a PACE TIE-BAND: accounts within paceTieBand of the best paceScore are
 // "equally behind" → spread a concurrent burst across them by load (fewest warm
 // sessions, then fewest in-flight) instead of dogpiling the single best.
-export function pickAccountForBinding(mgr, { allowApikey = false, model = null, advisorModel = null } = {}) {
-  const usableAll = mgr.accounts.filter(a => mgr._isUsable(a));
+export function pickAccountForBinding(mgr, { allowApikey = false, model = null, advisorModel = null, excludeIndexes = null } = {}) {
+  const usableAll = mgr.accounts.filter(a => mgr._isUsable(a) && !(excludeIndexes && excludeIndexes.has(a.index)));
   if (usableAll.length === 0) return mgr._soonestUsableOrNull();
   // apikey accounts are a STRICT last resort: an apikey has no weekly line → flat-0
   // paceScore that would otherwise park PAID traffic while healthy Max headroom

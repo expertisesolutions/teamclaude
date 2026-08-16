@@ -13,16 +13,24 @@
 // x-claude-code-session-id header). A warm binding stays put (cache locality); it
 // rebinds ONLY on a blocker (bound account throttled / hard-capped → immediate),
 // after the cache window lapses (idle ≥ window → free to rebalance), when the
-// account is far past its weekly line, or when a premium request lands on a
-// premium-capped account. Falls back to the global picker when there is no
-// session id (warmer / health checks / non-Claude-Code clients). Returns null only
-// when the pool is genuinely exhausted (server returns an honest 429).
+// account is far past its weekly line, when a premium request lands on a
+// premium-capped account, or when the caller explicitly excludes the bound
+// account (opts.excludeIndexes — a same-request-chain failover retry that just
+// got a header-less 429 from it; see http/forward.js). A header-less 429 never
+// benches the account (core/bench.js — reactive-only, no guessed cooldown), so
+// without this the warm binding would otherwise keep re-selecting the very
+// account that just failed, burning the whole failover budget on one account
+// while the rest of the pool sits idle. Falls back to the global picker when
+// there is no session id (warmer / health checks / non-Claude-Code clients).
+// Returns null only when the pool is genuinely exhausted (server returns an
+// honest 429).
 export function getAccountForSession(mgr, sessionId, opts = {}) {
   mgr._sweepAll();
   mgr._evictStaleBindings();
   if (!sessionId) return mgr.getActiveAccount(opts);
 
   const now = Date.now();
+  const excludeIndexes = opts.excludeIndexes;
   const b = mgr.sessionBindings.get(sessionId);
   if (b) {
     const acct = mgr.accounts[b.index];
@@ -35,22 +43,26 @@ export function getAccountForSession(mgr, sessionId, opts = {}) {
     // every premium request on it would 429. Premium = executor OR nested advisor
     // model (DL-2841). Non-premium requests keep the binding.
     const premiumMiss = mgr._premiumRequested(opts) && mgr._premiumRejected(acct);
+    const excluded = !!(excludeIndexes && excludeIndexes.has(b.index));
     if (acct && warm && !mgr._isBlocked(acct) && !mgr._atHardLimit(acct)
         && !farOverLine
-        && !mgr._apikeyShouldYield(acct) && !premiumMiss) {
+        && !mgr._apikeyShouldYield(acct) && !premiumMiss && !excluded) {
       b.lastUsedAt = now;
       return acct;
     }
   }
 
-  // (Re)bind: no binding, window lapsed, or bound account blocked/capped.
+  // (Re)bind: no binding, window lapsed, bound account blocked/capped, or
+  // excluded for this retry chain.
   const chosen = mgr._pickAccountForBinding(opts);
   if (!chosen) return null; // genuinely exhausted — server returns an honest 429
 
   const prevIdx = b?.index;
   const stillWarm = b && now - b.lastUsedAt < mgr.cacheAffinityWindowMs;
+  const wasExcluded = !!(b && excludeIndexes && excludeIndexes.has(b.index));
   const reason = !b ? 'new session'
     : !stillWarm ? 'window lapsed'
+    : wasExcluded ? 'excluded — retry within request'
     : 'blocker'; // was warm; bound acct blocked/capped
   // Preserve per-session stats across a rebind — a session's work spans its account
   // switches (firstSeenAt = the session's true start, not the latest bind).

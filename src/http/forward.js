@@ -198,11 +198,23 @@ function formatHeaders(headers) {
 export async function forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir) {
   const maxRetries = accountManager.accounts.length;
 
+  // Per-round exclusion set: which accounts already failed IN THIS failover
+  // chain (retryCount 0 → maxRetries), so a same-round retry never re-picks an
+  // account that just 429'd us — a header-less 429 doesn't bench the account
+  // (core/bench.js is reactive-only), so without this the session's warm
+  // binding would keep re-selecting it every retry, burning all maxRetries
+  // attempts on the one bad account while the rest of the pool sits idle.
+  // Reset at the start of every fresh round (retryCount === 0): both the very
+  // first attempt and each holdForThrottle re-entry, so a wait genuinely gives
+  // a previously-excluded account another chance.
+  if (retryCount === 0) ctx.excludedAccountIndexes = new Set();
+
   // Select account — per-session cache-affinity routing (D-1728). The
   // x-claude-code-session-id header is stable per Claude Code session; a warm
-  // session sticks to its bound account, switching only on a blocker or after
-  // the cache window lapses. No header (warmer / health / non-CC) → global
-  // getActiveAccount() fallback (unchanged behavior).
+  // session sticks to its bound account, switching only on a blocker, after
+  // the cache window lapses, or when excluded for this round (see above). No
+  // header (warmer / health / non-CC) → global getActiveAccount() fallback
+  // (unchanged behavior).
   const sessionId = req.headers['x-claude-code-session-id'] || null;
   // DL-3105: streaming, byte-exact parse of the outbound body (model.js) — replaces
   // the whole-body JSON.parse. reqModel = the executor (top-level `model`); advisorModel
@@ -222,7 +234,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // D1DX (D-2420): the apikey is admitted only once the hold loop has set
   // ctx.allowApikey (max wait elapsed, or pool hard-capped). Normal binds keep it
   // gated so an all-OAuth-throttled pool returns null → HOLD, not the paid key.
-  const account = accountManager.getAccountForSession(sessionId, { allowApikey: ctx.allowApikey === true, model: reqModel, advisorModel });
+  const account = accountManager.getAccountForSession(sessionId, { allowApikey: ctx.allowApikey === true, model: reqModel, advisorModel, excludeIndexes: ctx.excludedAccountIndexes });
   if (!account) {
     // D1DX patch (D-1741): all accounts throttled at selection time — HOLD the
     // inference request and poll for one to free up, instead of returning a 429
@@ -274,6 +286,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   }
   if (account.status === 'error' && retryCount < maxRetries) {
     accountManager.noteInflightEnd(account.index); // release before the failover re-selects + re-reserves
+    ctx.excludedAccountIndexes.add(account.index);
     return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir);
   }
 
@@ -386,6 +399,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         logSections.push(`=== RESPONSE 429 — "${account.name}" rate-limited (retry-after header: ${headerRetryAfter ?? 'none'}), failing over ===\n${formatHeaders(upstreamRes.headers)}`);
       }
       console.log(`[TeamClaude] 429 on "${account.name}" — rate-limited (header: ${headerRetryAfter ?? 'none'}), failing over`);
+      ctx.excludedAccountIndexes.add(account.index);
 
       if (retryCount < maxRetries && !res.headersSent) {
         return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir);
@@ -529,6 +543,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
 
     if (retryCount < maxRetries && !res.headersSent) {
       account.status = 'error';
+      ctx.excludedAccountIndexes.add(account.index);
       return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir);
     }
     ctx.status = 502;

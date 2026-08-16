@@ -41,6 +41,29 @@ const H = 3600 * 1000, D = 24 * H;
   const rebind = am.getAccountForSession('S1');               // bound blocked → switch now
   ok('blocker (429) rebinds the session immediately to a different account', rebind.name !== bound.name); }
 
+// ── excludeIndexes → rebind even though the bound account is NOT blocked ──────
+// (a same-request-chain failover retry after a header-less 429, which never
+// benches the account — see core/bench.js. Without this, a warm binding would
+// keep returning the just-failed account on every retry within the round.)
+{ const am = mk();
+  const bound = am.getAccountForSession('S1');
+  const excludeIndexes = new Set([bound.index]);
+  const rebind = am.getAccountForSession('S1', { excludeIndexes });
+  ok('excluded bound account (still unblocked) rebinds to a different account', rebind != null && rebind.name !== bound.name); }
+
+// excludeIndexes covering the WHOLE pool → genuinely no candidate this round (null).
+{ const am = mk();
+  const bound = am.getAccountForSession('S1');
+  const excludeIndexes = new Set(am.accounts.map(a => a.index));
+  ok('every account excluded this round → null (falls through to hold, not a hammered account)',
+     am.getAccountForSession('S1', { excludeIndexes }) === null); }
+
+// without excludeIndexes, an unblocked warm binding still stays put (no regression).
+{ const am = mk();
+  const bound = am.getAccountForSession('S1');
+  const again = am.getAccountForSession('S1', { excludeIndexes: new Set() });
+  ok('empty excludeIndexes does not disturb a normal warm binding', again.name === bound.name); }
+
 // ── window lapsed → rebind allowed; lands on a usable account ─────────────────
 { const am = mk();
   const bound = am.getAccountForSession('S1');
