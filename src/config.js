@@ -18,6 +18,7 @@ export function createDefaultConfig() {
     },
     upstream: 'https://api.anthropic.com',
     warmOnStartup: true,           // ping each account at boot to anchor rate-limit windows
+    shapeClaudeCodeRequest: false, // GATEWAY-ONLY: reshape OAuth requests as first-party Claude Code (Todo 5/6)
     // ── Routing (D1DX, D-2104) — real-data pace-to-weekly-line ──
     switchThreshold: 0.98,         // reporting band only (the near-ceiling display log)
     cacheAffinityWindowSec: 300,   // a session sticks to its account while used within this window

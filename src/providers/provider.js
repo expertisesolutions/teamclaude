@@ -22,6 +22,20 @@
 //   parseUsage(usage)            token/cache extraction from a usage object
 //   classifyRateLimit(res)       EXPLICIT signals only → { retryAfterSec | null }
 //
+// Optional GATEWAY-ONLY shape hooks (architecture-v3 §7b, Todo 5/6). These are
+// called by forwardRequest only when the `shapeClaudeCodeRequest` config flag is ON.
+// Every adapter that does NOT implement them gets the default no-op via the exported
+// constants below (callers use `(provider.prepareRequestHeaders ?? defaultPrepareRequestHeaders)(...)`).
+//
+//   prepareRequestHeaders(headers, account, ctx)  mutate/rebuild outbound headers for
+//                                                 first-party fingerprint; MUST NOT set
+//                                                 `authorization` (applyAuth, called after,
+//                                                 owns the pooled Bearer)
+//   prepareRequestBody(body, account)             idempotent body transform (billing header
+//                                                 + identity prefix + mcp_ tool prefixing)
+//   transformResponse(response, account)          wrap the upstream fetch Response to strip
+//                                                 mcp_ tool-name prefixes from the SSE stream
+//
 // The registry maps name → adapter instance. Account config gains `provider`
 // (default 'anthropic'); an UNREGISTERED value resolves to the default adapter,
 // so today's accounts — including the D-2655 apikey leg whose `provider` field is
@@ -31,6 +45,10 @@
 //   • covered by test/provider-seam.test.mjs (registry resolution + adapter shape)
 //     and, end-to-end, by the http integration suites (all-throttled-hold,
 //     http-passthrough, http-auth drive the real adapter through forwardRequest).
+
+export const defaultPrepareRequestHeaders = (headers, _account, _ctx) => headers;
+export const defaultPrepareRequestBody    = (body, _account) => body;
+export const defaultTransformResponse     = (response, _account) => response;
 
 const REGISTRY = new Map();
 const DEFAULT_PROVIDER = 'anthropic';

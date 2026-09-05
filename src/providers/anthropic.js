@@ -9,6 +9,7 @@
 
 import { registerProvider } from './provider.js';
 import { modelFamily } from '../model.js';
+import { buildRequestHeaders, prepareClaudeRequest, transformResponseStream } from '../../vendor/claude-shape/index.js';
 
 const DEFAULT_BASE_URL = 'https://api.anthropic.com';
 
@@ -24,12 +25,14 @@ class AnthropicProvider {
     // Deployment default upstream; a per-account `upstream` overrides it. Set from
     // config at boot via configure(); the literal is the fallback.
     this.defaultBaseUrl = DEFAULT_BASE_URL;
+    this._shapeClaudeCodeRequest = false;
   }
 
   // Fold the deployment's `upstream` config into the default origin (createProxyServer
   // → configureProviders). A per-account override still wins in baseUrl().
   configure(config) {
     if (config && config.upstream) this.defaultBaseUrl = config.upstream;
+    if (config) this._shapeClaudeCodeRequest = config.shapeClaudeCodeRequest === true;
   }
 
   // Upstream origin for this account. Honors the D-2655 per-account `upstream`
@@ -134,6 +137,45 @@ class AnthropicProvider {
   classifyRateLimit(res) {
     const hdr = parseInt(res.headers.get('retry-after'), 10);
     return { retryAfterSec: Number.isNaN(hdr) ? null : hdr };
+  }
+
+  // ── Gateway-only shape hooks (architecture-v3 §7b) ──────────────────────────
+  // All three are gated: shapeClaudeCodeRequest flag ON AND account.type === 'oauth'.
+  // When either condition is false the hook is a no-op (returns input unchanged).
+  // applyAuth is always called AFTER prepareRequestHeaders, so prepareRequestHeaders
+  // MUST NOT set `authorization` — delete it after merging buildRequestHeaders output.
+
+  prepareRequestHeaders(headers, account, ctx) {
+    if (!this._shapeClaudeCodeRequest || account.type !== 'oauth') return headers;
+    const shaped = buildRequestHeaders(
+      null,
+      { headers },
+      '',
+      ctx.reqModel ?? 'unknown',
+      undefined,
+    );
+    for (const [key, value] of shaped.entries()) {
+      headers[key.toLowerCase()] = value;
+    }
+    delete headers['authorization'];
+    if (ctx.inboundSessionId) {
+      headers['x-claude-code-session-id'] = ctx.inboundSessionId;
+    }
+    return headers;
+  }
+
+  prepareRequestBody(body, account) {
+    if (!this._shapeClaudeCodeRequest || account.type !== 'oauth') return body;
+    if (Buffer.isBuffer(body)) {
+      const shaped = prepareClaudeRequest(body.toString());
+      return typeof shaped === 'string' ? Buffer.from(shaped) : body;
+    }
+    return prepareClaudeRequest(body);
+  }
+
+  transformResponse(response, account) {
+    if (!this._shapeClaudeCodeRequest || account.type !== 'oauth') return response;
+    return transformResponseStream(response);
   }
 }
 
