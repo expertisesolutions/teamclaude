@@ -195,6 +195,22 @@ function formatHeaders(headers) {
   return Object.entries(headers).map(([k, v]) => `  ${k}: ${v}`).join('\n');
 }
 
+function nonRetryableResponse(upstreamRes, body) {
+  const headers = {};
+  for (const [key, value] of upstreamRes.headers.entries()) {
+    if (HOP_BY_HOP_HEADERS.has(key)) continue;
+    if (key === 'content-encoding' || key === 'content-length') continue;
+    headers[key] = value;
+  }
+  return { status: upstreamRes.status, headers, body };
+}
+
+function sendNonRetryableResponse(res, response) {
+  if (res.destroyed || res.headersSent || res.writableEnded) return;
+  res.writeHead(response.status, response.headers);
+  res.end(response.body);
+}
+
 export async function forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir) {
   const maxRetries = accountManager.accounts.length;
 
@@ -207,7 +223,11 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // Reset at the start of every fresh round (retryCount === 0): both the very
   // first attempt and each holdForThrottle re-entry, so a wait genuinely gives
   // a previously-excluded account another chance.
-  if (retryCount === 0) ctx.excludedAccountIndexes = new Set();
+  if (retryCount === 0) {
+    ctx.excludedAccountIndexes = new Set();
+    ctx.nonRetryable429 = null;
+    ctx.retryable429Seen = false;
+  }
 
   // Select account — per-session cache-affinity routing (D-1728). The
   // x-claude-code-session-id header is stable per Claude Code session; a warm
@@ -216,6 +236,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // header (warmer / health / non-CC) → global getActiveAccount() fallback
   // (unchanged behavior).
   const sessionId = req.headers['x-claude-code-session-id'] || null;
+  ctx.inboundSessionId = sessionId; // forwarded via prepareRequestHeaders so the shape hook can read it
   // DL-3105: streaming, byte-exact parse of the outbound body (model.js) — replaces
   // the whole-body JSON.parse. reqModel = the executor (top-level `model`); advisorModel
   // = a model nested in the advisor tool (Claude Code's advisor tool, DL-2841), which
@@ -236,6 +257,12 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // gated so an all-OAuth-throttled pool returns null → HOLD, not the paid key.
   const account = accountManager.getAccountForSession(sessionId, { allowApikey: ctx.allowApikey === true, model: reqModel, advisorModel, excludeIndexes: ctx.excludedAccountIndexes });
   if (!account) {
+    // Header-less non-retryable 429s do not bench accounts, but the same-round
+    // exclusion set still makes selection return null after each account was
+    // tried once. Return the last explicit upstream error before entering HOLD.
+    if (ctx.nonRetryable429 && !ctx.retryable429Seen) {
+      return sendNonRetryableResponse(res, ctx.nonRetryable429);
+    }
     // D1DX patch (D-1741): all accounts throttled at selection time — HOLD the
     // inference request and poll for one to free up, instead of returning a 429
     // that aborts the agent. (Was: immediate 429 with a real-reset-aware
@@ -308,7 +335,8 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // override), and the outbound model map. Policy (selection/failover/hold) already
   // ran in core; an adapter only describes its upstream, it never softens a gate.
   const provider = resolveProvider(account);
-  provider.applyAuth(account, headers);
+  provider.prepareRequestHeaders(headers, account, ctx); // §7b: first-party header fingerprint; MUST run before applyAuth
+  provider.applyAuth(account, headers);                  // always runs LAST — pooled OAuth Bearer wins
 
   // mapModel: resolve the outbound model for this account. null = this account is
   // NOT a route for reqModel — the no-alternative signal (§5 / DL-2536). Unreachable
@@ -333,6 +361,12 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         if (k.toLowerCase() === 'content-length') delete headers[k];
       }
     } catch { /* non-JSON body — forward unchanged */ }
+  }
+  outBody = provider.prepareRequestBody(outBody, account); // §7b: billing entry + mcp_ prefix after mapModel rewrite
+  if (outBody !== body) {
+    for (const k of Object.keys(headers)) {
+      if (k.toLowerCase() === 'content-length') delete headers[k];
+    }
   }
 
   const upstreamUrl = `${provider.baseUrl(account)}${req.url}`;
@@ -369,7 +403,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // invocation's finally fires the moment that recursive call yields at its first
   // `await`, so the count never accumulates across the retry chain.
   try {
-    const upstreamRes = await fetch(upstreamUrl, {
+    let upstreamRes = await fetch(upstreamUrl, {
       method,
       headers,
       body: ['GET', 'HEAD'].includes(method) ? undefined : outBody,
@@ -391,14 +425,22 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       // server retry-after as-is (null when absent) so markRateLimited derives the
       // real window from the unified resets instead of a blind 60s (§7 reactive-only).
       const { retryAfterSec: headerRetryAfter } = provider.classifyRateLimit(upstreamRes);
-      // Discard the 429 response body
-      await upstreamRes.body?.cancel();
+      const shouldRetry = upstreamRes.headers.get('x-should-retry') !== 'false';
+      if (shouldRetry) {
+        ctx.retryable429Seen = true;
+        await upstreamRes.body?.cancel();
+      } else {
+        const responseBody = Buffer.from(await upstreamRes.arrayBuffer());
+        // The most recently attempted account is the best error to surface: it
+        // reflects the final route tried after session-affinity failover.
+        ctx.nonRetryable429 = nonRetryableResponse(upstreamRes, responseBody);
+      }
       accountManager.markRateLimited(account.index, headerRetryAfter);
 
       if (logDir) {
         logSections.push(`=== RESPONSE 429 — "${account.name}" rate-limited (retry-after header: ${headerRetryAfter ?? 'none'}), failing over ===\n${formatHeaders(upstreamRes.headers)}`);
       }
-      console.log(`[TeamClaude] 429 on "${account.name}" — rate-limited (header: ${headerRetryAfter ?? 'none'}), failing over`);
+      console.log(`[TeamClaude] 429 on "${account.name}" — rate-limited (header: ${headerRetryAfter ?? 'none'}, retryable: ${shouldRetry}), failing over`);
       ctx.excludedAccountIndexes.add(account.index);
 
       if (retryCount < maxRetries && !res.headersSent) {
@@ -472,6 +514,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       accountManager.noteSuccess();
       accountManager.noteAccountSuccess(account.index);
     }
+    // §7b: wrap the response body to strip mcp_ tool-name prefixes from the SSE stream.
+    // Called AFTER 429/5xx branches (error responses are never re-shaped) and BEFORE
+    // the streaming/buffered consumption below. No-op unless shapeClaudeCodeRequest + oauth.
+    upstreamRes = provider.transformResponse(upstreamRes, account) || upstreamRes;
 
     // Log response headers
     if (logDir) {
