@@ -8,6 +8,7 @@ import { loadOrCreateConfig, loadConfig, saveConfig, saveConfigSync, atomicConfi
 import { resolveLogDir, appendOpLog, pruneOldLogs, setLogRetentionHours } from '../../oplog.js';
 import { BUILD } from '../../version.js';
 import { argValue, resolveAccounts, findConfigAccount, syncAccountsFromDisk } from '../shared.js';
+import { signalShutdown, SHUTDOWN_DRAIN_MS } from '../../http/forward.js';
 
 // ── server ──────────────────────────────────────────────────
 
@@ -158,7 +159,7 @@ export async function serverCommand() {
         if (!diskConfig) return 0;
         return syncAccountsFromDisk(diskConfig, config, accountManager);
       },
-      onQuit: () => { prober.stop(); flushTokensSync(); accountManager.saveLedger(); server.close(() => process.exit(0)); },
+      onQuit: () => { prober.stop(); signalShutdown(); flushTokensSync(); accountManager.saveLedger(); server.close(() => process.exit(0)); },
     });
     hooks = {
       onRequestStart: (id, info) => tui.onRequestStart(id, info),
@@ -367,19 +368,21 @@ export async function serverCommand() {
   });
 
   if (!tui) {
-    process.on('SIGINT', () => {
+    let _shuttingDown = false;
+    const shutdownGracefully = () => {
+      if (_shuttingDown) return;
+      _shuttingDown = true;
       console.log('\n[TeamClaude] Shutting down...');
+      server.close();
       prober.stop();
-      flushTokensSync();
-      accountManager.saveLedger();
-      server.close(() => process.exit(0));
-    });
-    process.on('SIGTERM', () => {
-      console.log('\n[TeamClaude] Shutting down...');
-      prober.stop();
-      flushTokensSync();
-      accountManager.saveLedger();
-      server.close(() => process.exit(0));
-    });
+      signalShutdown();
+      setTimeout(() => {
+        flushTokensSync();
+        accountManager.saveLedger();
+        process.exit(0);
+      }, SHUTDOWN_DRAIN_MS);
+    };
+    process.on('SIGINT', shutdownGracefully);
+    process.on('SIGTERM', shutdownGracefully);
   }
 }

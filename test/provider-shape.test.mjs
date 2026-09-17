@@ -84,16 +84,22 @@ configureProviders({ upstream: 'http://127.0.0.1:1', shapeClaudeCodeRequest: tru
     parsed.system.some(e => typeof e.text === 'string' && e.text.startsWith('x-anthropic-billing-header')));
 }
 
-// ── Flag ON + OAuth: body already shaped — idempotent ────────────────────────
+// ── Flag ON + OAuth: fully-shaped body (identity + billing) — byte-identical ─
+// The robust guard requires BOTH identity prefix AND billing header present exactly
+// once (not billing sentinel alone). A body with only a billing header is treated
+// as partial/spoofed and re-shaped; this test uses the correct fully-shaped form.
 {
   const account = { type: 'oauth', credential: 'pool-bearer-xyz' };
   const preShapedStr = JSON.stringify({
     model: 'claude-sonnet-4-5',
-    system: [{ type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1; cc_entrypoint=cli; cch=abc;' }],
+    system: [
+      { type: 'text', text: "You are Claude Code, Anthropic's official CLI for Claude." },
+      { type: 'text', text: 'x-anthropic-billing-header: cc_version=2.1; cc_entrypoint=cli; cch=abc;' },
+    ],
     messages: [{ role: 'user', content: 'hi' }],
   });
   const result = anthropic.prepareRequestBody(preShapedStr, account);
-  ok('already-shaped body returned unchanged (idempotent guard)', result === preShapedStr);
+  ok('fully-shaped body returned unchanged (robust idempotent guard: identity + billing present)', result === preShapedStr);
 }
 
 // ── Flag ON + OAuth: transformResponse strips mcp_ prefix from SSE stream ────

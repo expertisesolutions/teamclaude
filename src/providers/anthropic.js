@@ -9,7 +9,7 @@
 
 import { registerProvider } from './provider.js';
 import { modelFamily } from '../model.js';
-import { buildRequestHeaders, prepareClaudeRequest, transformResponseStream } from '../../vendor/claude-shape/index.js';
+import { buildRequestHeaders, prepareClaudeRequest, transformResponseStream, SYSTEM_IDENTITY_PREFIX } from '../../vendor/claude-shape/index.js';
 
 const DEFAULT_BASE_URL = 'https://api.anthropic.com';
 
@@ -166,11 +166,47 @@ class AnthropicProvider {
 
   prepareRequestBody(body, account) {
     if (!this._shapeClaudeCodeRequest || account.type !== 'oauth') return body;
-    if (Buffer.isBuffer(body)) {
-      const shaped = prepareClaudeRequest(body.toString());
-      return typeof shaped === 'string' ? Buffer.from(shaped) : body;
+    const isBuffer = Buffer.isBuffer(body);
+    const bodyStr = isBuffer ? body.toString() : (typeof body === 'string' ? body : null);
+    if (bodyStr === null) return body;
+
+    let parsed;
+    try { parsed = JSON.parse(bodyStr); } catch { return body; }
+
+    // Robust idempotence: verify BOTH identity prefix AND billing header are present
+    // EXACTLY ONCE, and all tools carry the mcp_ prefix.  Do not trust the billing
+    // sentinel alone — a spoofed, partial, or duplicate body must be repaired.
+    if (Array.isArray(parsed.system)) {
+      const idCount  = parsed.system.filter(e => e.type === 'text' && e.text === SYSTEM_IDENTITY_PREFIX).length;
+      const bilCount = parsed.system.filter(e => e.type === 'text' && typeof e.text === 'string' && e.text.startsWith('x-anthropic-billing-header')).length;
+      const allToolsPrefixed = !Array.isArray(parsed.tools) ||
+        parsed.tools.every(t => typeof t.name === 'string' && t.name.startsWith('mcp_'));
+
+      if (idCount === 1 && bilCount === 1 && allToolsPrefixed) {
+        // Fully and canonically shaped — return original bytes unchanged.
+        return body;
+      }
+
+      // Partial / spoofed / duplicate: normalize then re-shape from scratch.
+      // Strip existing identity/billing so prepareClaudeRequest adds them fresh (no duplicates).
+      // Strip existing mcp_ prefixes so transformBody re-prefixes correctly (no double-prefix).
+      const cleanSystem = parsed.system.filter(e =>
+        !(e.type === 'text' && e.text === SYSTEM_IDENTITY_PREFIX) &&
+        !(e.type === 'text' && typeof e.text === 'string' && e.text.startsWith('x-anthropic-billing-header')));
+      const normalized = { ...parsed, system: cleanSystem };
+      if (Array.isArray(parsed.tools)) {
+        normalized.tools = parsed.tools.map(t =>
+          (typeof t.name === 'string' && t.name.startsWith('mcp_')) ? { ...t, name: t.name.slice(4) } : t);
+      }
+      const shaped = prepareClaudeRequest(JSON.stringify(normalized));
+      if (typeof shaped !== 'string') return body;
+      return isBuffer ? Buffer.from(shaped) : shaped;
     }
-    return prepareClaudeRequest(body);
+
+    // No system array yet — shape normally.
+    const shaped = prepareClaudeRequest(bodyStr);
+    if (typeof shaped !== 'string') return body;
+    return isBuffer ? Buffer.from(shaped) : shaped;
   }
 
   transformResponse(response, account) {

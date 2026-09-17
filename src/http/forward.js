@@ -34,6 +34,40 @@ const HOP_BY_HOP_HEADERS = new Set([
 // D1DX (D-2420): apikeyDeadlineSec/apikeyLeadSec gate the paid-key last resort.
 let HOLD = { budgetSec: 1800, pollSec: 5, apikeyDeadlineSec: 300, apikeyLeadSec: 1 };
 
+// Gateway config knobs — set once by configureForward at startup.
+// serverErrorRetryBudgetSec: total time budget for 5xx exponential backoff (0 = immediate fast-fail).
+// upstreamRequestTimeoutSec: per-fetch timeout via AbortSignal (0 = disabled).
+// shutdownDrainTimeoutSec: maximum time shutdown waits for in-flight requests to complete.
+let OVERLOAD_BUDGET_MS     = 60 * 60 * 1000; // default 1 hour
+let UPSTREAM_TIMEOUT_MS    = 0;              // default: no per-request timeout
+let SHUTDOWN_DRAIN_MS      = 30_000;         // default 30 s
+
+// Shutdown signal: aborted by signalShutdown() when the process is shutting down.
+// The Set tracks per-request controllers so signalShutdown() can abort them all.
+let _shutdownController    = new AbortController();
+const _activeControllers   = new Set();
+
+export function signalShutdown() {
+  _shutdownController.abort();
+  for (const c of _activeControllers) c.abort();
+  _activeControllers.clear();
+}
+
+export function resetShutdownSignal() {
+  _shutdownController = new AbortController();
+  _activeControllers.clear();
+}
+
+export { SHUTDOWN_DRAIN_MS };
+
+function sleepWithAbort(ms, signal) {
+  return new Promise(resolve => {
+    if (signal?.aborted) return resolve();
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+  });
+}
+
 // D1DX patch (D-1741): resolve the all-throttled hold knobs once, at server
 // construction. createProxyServer calls this before the listener is created.
 export function configureForward(config) {
@@ -51,6 +85,12 @@ export function configureForward(config) {
     apikeyDeadlineSec: Number.isFinite(config.apikeyFallbackDeadlineSec) ? config.apikeyFallbackDeadlineSec : 290,
     apikeyLeadSec:     Number.isFinite(config.apikeyLastResortLeadSec) ? config.apikeyLastResortLeadSec : 1,
   };
+  OVERLOAD_BUDGET_MS  = (Number.isFinite(config.serverErrorRetryBudgetSec) && config.serverErrorRetryBudgetSec >= 0)
+    ? config.serverErrorRetryBudgetSec * 1000 : 60 * 60 * 1000;
+  UPSTREAM_TIMEOUT_MS = (Number.isFinite(config.upstreamRequestTimeoutSec) && config.upstreamRequestTimeoutSec > 0)
+    ? config.upstreamRequestTimeoutSec * 1000 : 0;
+  SHUTDOWN_DRAIN_MS   = (Number.isFinite(config.shutdownDrainTimeoutSec) && config.shutdownDrainTimeoutSec >= 0)
+    ? config.shutdownDrainTimeoutSec * 1000 : 30_000;
 }
 
 // #83 (d723417): paths bound to the CLIENT's own claude.ai identity, not a pooled
@@ -227,6 +267,17 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     ctx.excludedAccountIndexes = new Set();
     ctx.nonRetryable429 = null;
     ctx.retryable429Seen = false;
+    // Per-request AbortController: disconnect OR upstreamRequestTimeoutSec OR shutdown.
+    // Shared across the retry chain (ctx persists retries); only created once.
+    ctx._abortController = new AbortController();
+    _activeControllers.add(ctx._abortController);
+    req.once('close', () => ctx._abortController.abort());
+    ctx._abortController.signal.addEventListener('abort',
+      () => _activeControllers.delete(ctx._abortController), { once: true });
+    if (UPSTREAM_TIMEOUT_MS > 0) {
+      const timer = setTimeout(() => ctx._abortController.abort(), UPSTREAM_TIMEOUT_MS);
+      ctx._abortController.signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+    }
   }
 
   // Select account — per-session cache-affinity routing (D-1728). The
@@ -407,6 +458,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       method,
       headers,
       body: ['GET', 'HEAD'].includes(method) ? undefined : outBody,
+      signal: ctx._abortController?.signal,
       redirect: 'manual',
     });
 
@@ -471,7 +523,6 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       await upstreamRes.body?.cancel();
       if (ctx.overloadStart == null) ctx.overloadStart = Date.now();
       ctx.overloadAttempts = (ctx.overloadAttempts || 0) + 1;
-      const OVERLOAD_BUDGET_MS = 60 * 60 * 1000; // ~1 hour total
       const elapsed = Date.now() - ctx.overloadStart;
       // exponential backoff: 1s, 2s, 4s, ... capped at 60s/wait
       const backoff = Math.min(60000, 1000 * 2 ** Math.min(ctx.overloadAttempts - 1, 6));
@@ -480,10 +531,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         if (logDir) {
           logSections.push(`=== RESPONSE ${serverStatus} — server error, retry ${ctx.overloadAttempts} after ${backoff}ms (elapsed ${Math.round(elapsed / 1000)}s) ===\n${formatHeaders(upstreamRes.headers)}`);
         }
-        console.log(`[TeamClaude] ${serverStatus} server error on "${account.name}" — retry ${ctx.overloadAttempts} in ${Math.round(backoff / 1000)}s (elapsed ${Math.round(elapsed / 1000)}s/3600s)`);
-        await new Promise(resolve => setTimeout(resolve, backoff));
-        // Client may have disconnected during the wait
-        if (res.destroyed) return;
+        const budgetSec = Math.round(OVERLOAD_BUDGET_MS / 1000);
+        console.log(`[TeamClaude] ${serverStatus} server error on "${account.name}" — retry ${ctx.overloadAttempts} in ${Math.round(backoff / 1000)}s (elapsed ${Math.round(elapsed / 1000)}s/${budgetSec}s)`);
+        await sleepWithAbort(backoff, ctx._abortController?.signal);
+        if (ctx._abortController?.signal?.aborted || res.destroyed) return;
         return forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir);
       }
 
@@ -569,6 +620,12 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       res.end(buf);
     }
   } catch (err) {
+    // Signal-driven abort (client disconnect, upstream timeout, shutdown): close quietly.
+    if (err.name === 'AbortError' || err.code === 'ABORT_ERR') {
+      if (!res.headersSent) res.destroy();
+      return;
+    }
+
     console.error(`[TeamClaude] Upstream error (account "${account.name}"):`, err.message);
 
     if (logDir) {
@@ -672,8 +729,8 @@ async function holdForThrottle(req, res, body, accountManager, upstream, hooks, 
     const cap = hasApikey ? `${HOLD.apikeyDeadlineSec}s→apikey` : `${HOLD.budgetSec}s`;
     console.log(`[TeamClaude] all OAuth throttled — holding request ${reqId} (waited ${Math.round(elapsedMs / 1000)}s/${cap})`);
   }
-  await new Promise(resolve => setTimeout(resolve, waitMs));
-  if (res.destroyed) return;
+  await sleepWithAbort(waitMs, ctx._abortController?.signal);
+  if (ctx._abortController?.signal?.aborted || res.destroyed) return;
 
   // Re-attempt from a clean failover budget — pool state changed during the wait.
   return forwardRequest(req, res, body, accountManager, upstream, 0, hooks, reqId, ctx, logDir);

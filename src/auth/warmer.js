@@ -6,14 +6,11 @@
 // mgr.ensureTokenFresh (the coalesced per-PROCESS refresh) so an expired token is
 // refreshed clobber-safely by the running proxy itself, never a second process
 // racing the shared token store into invalid_grant.
-//   • covered by warm-headroom.test.
+//   • covered by warm-headroom.test + warmer-shape.test.
 
-// Warm all accounts at startup. The first pass is awaited (boot timing unchanged —
-// still bounded by the caller's 15s deadline). An account that fails on a NETWORK
-// error (proxy booted before Wi-Fi/VPN was up) is retried by a BOUNDED, TERMINATING
-// background pass (rewarmFailed) that self-heals within ~75s then stops — NOT a
-// perpetual timer. An account that REACHED the API (any HTTP status, incl. 429) is
-// anchored and never retried. Best-effort throughout: nothing here blocks boot.
+import { resolveProvider } from '../providers/provider.js';
+import '../providers/anthropic.js';
+
 export async function warmAll(mgr, upstream = 'https://api.anthropic.com') {
   console.log(`[TeamClaude] Warming ${mgr.accounts.length} account(s) at startup...`);
   const failed = [];
@@ -32,28 +29,29 @@ export async function warmAll(mgr, upstream = 'https://api.anthropic.com') {
   }
 }
 
-// Single warm attempt for one account. Refreshes the token, fires the minimal
-// request, folds the rate-limit headers into quota. Resolves once the API was
-// REACHED (returns the HTTP status — any status anchors the window); throws on a
-// network/token error so the caller can decide whether to retry.
+// Single warm attempt for one account. Routes through the provider hooks so
+// OAuth warming carries the first-party Claude Code fingerprint — the same
+// canonical path as /v1/messages.  An unshaped OAuth warm fires raw headers
+// (no sdk-cli user-agent) and Anthropic bills it as third-party usage, which
+// can flag the account.  Resolves once the API was REACHED (returns the HTTP
+// status — any status anchors the window); throws on a network/token error.
 export async function warmOne(mgr, account, upstream = 'https://api.anthropic.com') {
   await mgr.ensureTokenFresh(account.index);
-  const isOAuth = account.type === 'oauth';
+  const provider = resolveProvider(account);
   const headers = { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' };
-  if (isOAuth) {
-    headers['authorization'] = `Bearer ${account.credential}`;
-    headers['anthropic-beta'] = 'oauth-2025-04-20';
-  } else {
-    headers['x-api-key'] = account.credential;
-  }
+  const ctx = { reqModel: 'claude-haiku-4-5-20251001', inboundSessionId: null };
+  provider.prepareRequestHeaders(headers, account, ctx);
+  provider.applyAuth(account, headers);
+  const warmBody = JSON.stringify({
+    model: 'claude-haiku-4-5-20251001',
+    max_tokens: 1,
+    messages: [{ role: 'user', content: 'hi' }],
+  });
+  const outBody = provider.prepareRequestBody(warmBody, account);
   const res = await fetch(`${upstream}/v1/messages`, {
     method: 'POST',
     headers,
-    body: JSON.stringify({
-      model: 'claude-haiku-4-5-20251001',
-      max_tokens: 1,
-      messages: [{ role: 'user', content: 'hi' }],
-    }),
+    body: outBody,
   });
   const rl = {};
   for (const [k, v] of res.headers.entries()) {
