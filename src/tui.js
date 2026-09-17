@@ -322,6 +322,7 @@ export class TUI {
           amAcct.accountUuid = entry.accountUuid;
           amAcct.name = name;
           if (amAcct.status === 'error') amAcct.status = 'active';
+          amAcct.authError = false; // fresh import → credential is valid
         }
         this._addLog(`Updated account "${name}"`);
       } else {
@@ -380,17 +381,27 @@ export class TUI {
     // Issues segment: count throttled / exhausted accounts (kept on the summary line).
     const accounts = this.am.accounts || [];
     const throttledN = accounts.filter(a => a.status === 'throttled').length;
-    const errorN = accounts.filter(a => a.status === 'exhausted' || a.status === 'error').length;
+    const errorN = accounts.filter(a => (a.status === 'exhausted' || a.status === 'error') && !a.authError).length;
+    const authErrorAccts = accounts.filter(a => a.authError);
     let issuesSeg = '';
-    if (throttledN > 0) issuesSeg += gray(' · ') + yellow(`${throttledN} throttled`);
-    if (errorN > 0)     issuesSeg += gray(' · ') + red(`${errorN} error`);
+    if (throttledN > 0)    issuesSeg += gray(' · ') + yellow(`${throttledN} throttled`);
+    if (errorN > 0)        issuesSeg += gray(' · ') + red(`${errorN} error`);
+    if (authErrorAccts.length > 0) issuesSeg += gray(' · ') + red(`${authErrorAccts.length} invalid cred`);
 
     const lbl = s => gray(padW(s, 5)); // aligned gauge labels
-    return [
+    const lines = [
       ' ' + gray(`proxy ${sys.proxyRssMB}MB · up ${fmtDur(sys.proxyUptimeSec)} · ${cpus} cpus`) + issuesSeg,
       ' ' + lbl('RAM') + bar(ramRatio, GW) + gray(`  ${gb(sys.usedMemMB)}/${gb(sys.totalMemMB)}GB`),
       ' ' + lbl('CPU') + bar(cpuRatio, GW) + gray(`  ${cpuBusy != null ? cpuBusy + '% busy · ' : ''}load ${load} / ${cpus} cores`),
     ];
+    if (authErrorAccts.length > 0) {
+      const W = process.stdout.columns || 80;
+      const prefix = '  ' + red('no valid cred: ');
+      const available = W - dw(prefix) - 1;
+      const names = authErrorAccts.map(a => a.name).join(', ');
+      lines.push(prefix + red(available > 0 ? fitLine(names, available) : ''));
+    }
+    return lines;
   }
 
   render() {

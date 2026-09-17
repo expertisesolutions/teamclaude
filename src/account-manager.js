@@ -642,6 +642,7 @@ export class AccountManager {
         account.credential = newTokens.accessToken;
         account.refreshToken = newTokens.refreshToken;
         account.expiresAt = newTokens.expiresAt;
+        account.authError = false; // credential is valid again
         console.log(`[TeamClaude] Token refreshed for account "${account.name}"`);
         this._onTokenRefresh?.(accountIndex, newTokens);
       } catch (err) {
@@ -650,6 +651,7 @@ export class AccountManager {
         // a failed proactive refresh shouldn't kill a still-valid token
         if (!account.expiresAt || Date.now() >= account.expiresAt) {
           account.status = 'error';
+          account.authError = true; // expired credential — distinct from upstream/quota errors
         }
       } finally {
         account._refreshPromise = null;
@@ -677,6 +679,7 @@ export class AccountManager {
     if (refreshToken) account.refreshToken = refreshToken;
     account.expiresAt = expiresAt;
     if (account.status === 'error') account.status = 'active';
+    account.authError = false; // fresh tokens → credential is valid
     console.log(`[TeamClaude] Updated tokens for account "${account.name}"`);
     this._onTokenRefresh?.(accountIndex, {
       accessToken,
@@ -759,6 +762,7 @@ export class AccountManager {
         name: a.name,
         type: a.type,
         status: a.status,
+        authError: !!a.authError, // true only when OAuth refresh failed on an expired token
         inflight: a._inflight || 0, // D1DX (D-1903): live concurrent in-flight count
         benchSec: (a.status === 'throttled' && a.rateLimitedUntil)
           ? Math.max(0, Math.ceil((a.rateLimitedUntil - Date.now()) / 1000)) : 0,

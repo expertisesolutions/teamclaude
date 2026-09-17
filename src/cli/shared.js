@@ -138,6 +138,7 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
     } else if (freshCred.apiKey && mgr.credential !== freshCred.apiKey) {
       mgr.credential = freshCred.apiKey;
       if (mgr.status === 'error') mgr.status = 'active';
+      mgr.authError = false; // fresh key → credential is valid
       console.log(`[TeamClaude] Updated API key for "${mgr.name}"`);
     }
   }

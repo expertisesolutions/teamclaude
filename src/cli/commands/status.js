@@ -46,7 +46,8 @@ export async function statusCommand() {
       const current = acct.name === data.currentAccount ? ' *' : '';
 
       console.log(`  ${acct.name} (${acct.type})${current}`);
-      console.log(`    Status:   ${acct.status}`);
+      const statusLabel = acct.authError ? `${acct.status} (invalid credential — re-import or rotate)` : acct.status;
+      console.log(`    Status:   ${statusLabel}`);
 
       if (q.unified5h != null || q.unified7d != null) {
         const ses = q.unified5h != null ? (q.unified5h * 100).toFixed(1) + '%' : '-';

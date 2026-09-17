@@ -23,7 +23,7 @@ function startUpstream() {
       const auth = req.headers['authorization'] || '';
       if (auth.includes('tok-bad')) {
         hits.bad++;
-        res.writeHead(429, { 'content-type': 'application/json' }); // no retry-after
+        res.writeHead(429, { 'content-type': 'application/json', 'x-should-retry': 'false' }); // no retry-after
         res.end(JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'slow down' } }));
         return;
       }
