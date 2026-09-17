@@ -272,6 +272,16 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     ctx._abortController = new AbortController();
     _activeControllers.add(ctx._abortController);
     req.once('close', () => ctx._abortController.abort());
+    // http/server.js fully buffers the request body (`for await ... of req`)
+    // BEFORE calling forwardRequest, so by the time the `req.once('close')` above
+    // is registered the IncomingMessage has already ended and been destroyed —
+    // its 'close' fired at body-end and the listener never catches a LATER client
+    // disconnect. `res` 'close' is the reliable "client went away before we
+    // answered" signal (verified on Node 22: on an abortive disconnect only res/
+    // socket 'close' fire, never a second req 'close'). Guard on writableEnded so
+    // a normal completion is a no-op; a premature close aborts the upstream fetch,
+    // backoff/hold sleeps and SSE reads and releases the in-flight slot at once.
+    res.once('close', () => { if (!res.writableEnded) ctx._abortController.abort(); });
     ctx._abortController.signal.addEventListener('abort',
       () => _activeControllers.delete(ctx._abortController), { once: true });
     if (UPSTREAM_TIMEOUT_MS > 0) {
