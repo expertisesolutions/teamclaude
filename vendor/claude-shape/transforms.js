@@ -12,7 +12,10 @@ function prefixName(name) {
 /**
  * Reverse prefixName: strip TOOL_PREFIX and restore the original leading case.
  */
-function unprefixName(name) {
+function unprefixName(name, toolNameMap) {
+    if (toolNameMap && Object.prototype.hasOwnProperty.call(toolNameMap, name)) {
+        return toolNameMap[name];
+    }
     return `${name.charAt(0).toLowerCase()}${name.slice(1)}`;
 }
 const SYSTEM_IDENTITY = "You are Claude Code, Anthropic's official CLI for Claude.";
@@ -212,10 +215,10 @@ export function transformBody(body) {
         return body;
     }
 }
-export function stripToolPrefix(text) {
-    return text.replace(/"name"\s*:\s*"mcp_([^"]+)"/g, (_match, name) => `"name": "${unprefixName(name)}"`);
+export function stripToolPrefix(text, toolNameMap) {
+    return text.replace(/"name"\s*:\s*"mcp_([^"]+)"/g, (_match, name) => `"name": "${unprefixName(name, toolNameMap)}"`);
 }
-export function transformResponseStream(response) {
+export function transformResponseStream(response, toolNameMap) {
     if (!response.body) {
         return response;
     }
@@ -234,7 +237,7 @@ export function transformResponseStream(response) {
                     return;
                 }
                 const text = decoder.decode(value, { stream: true });
-                controller.enqueue(encoder.encode(stripToolPrefix(text)));
+                controller.enqueue(encoder.encode(stripToolPrefix(text, toolNameMap)));
             },
         });
         return new Response(passthrough, {
@@ -254,13 +257,13 @@ export function transformResponseStream(response) {
                 if (boundary !== -1) {
                     const completeEvent = buffer.slice(0, boundary + 2);
                     buffer = buffer.slice(boundary + 2);
-                    controller.enqueue(encoder.encode(stripToolPrefix(completeEvent)));
+                    controller.enqueue(encoder.encode(stripToolPrefix(completeEvent, toolNameMap)));
                     return;
                 }
                 const { done, value } = await reader.read();
                 if (done) {
                     if (buffer) {
-                        controller.enqueue(encoder.encode(stripToolPrefix(buffer)));
+                        controller.enqueue(encoder.encode(stripToolPrefix(buffer, toolNameMap)));
                         buffer = "";
                     }
                     controller.close();

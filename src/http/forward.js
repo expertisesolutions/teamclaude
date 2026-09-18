@@ -423,7 +423,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       }
     } catch { /* non-JSON body — forward unchanged */ }
   }
-  outBody = provider.prepareRequestBody(outBody, account); // §7b: billing entry + mcp_ prefix after mapModel rewrite
+  outBody = provider.prepareRequestBody(outBody, account, ctx); // §7b: billing entry + mcp_ prefix after mapModel rewrite
   if (outBody !== body) {
     for (const k of Object.keys(headers)) {
       if (k.toLowerCase() === 'content-length') delete headers[k];
@@ -578,7 +578,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // §7b: wrap the response body to strip mcp_ tool-name prefixes from the SSE stream.
     // Called AFTER 429/5xx branches (error responses are never re-shaped) and BEFORE
     // the streaming/buffered consumption below. No-op unless shapeClaudeCodeRequest + oauth.
-    upstreamRes = provider.transformResponse(upstreamRes, account) || upstreamRes;
+    upstreamRes = provider.transformResponse(upstreamRes, account, ctx) || upstreamRes;
 
     // Log response headers
     if (logDir) {

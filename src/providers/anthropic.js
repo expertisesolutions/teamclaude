@@ -164,7 +164,7 @@ class AnthropicProvider {
     return headers;
   }
 
-  prepareRequestBody(body, account) {
+  prepareRequestBody(body, account, ctx = {}) {
     if (!this._shapeClaudeCodeRequest || account.type !== 'oauth') return body;
     const isBuffer = Buffer.isBuffer(body);
     const bodyStr = isBuffer ? body.toString() : (typeof body === 'string' ? body : null);
@@ -172,6 +172,19 @@ class AnthropicProvider {
 
     let parsed;
     try { parsed = JSON.parse(bodyStr); } catch { return body; }
+
+    // OAuth shaping uppercases the first character after mcp_, which loses the
+    // caller's original case. Keep a request-local reverse map so native Claude
+    // Code tools (Read/Bash) and OpenCode tools (read/bash) both round-trip.
+    if (Array.isArray(parsed.tools)) {
+      ctx.toolNameMap = Object.create(null);
+      for (const tool of parsed.tools) {
+        if (typeof tool.name !== 'string' || !tool.name) continue;
+        const original = tool.name.startsWith('mcp_') ? tool.name.slice(4) : tool.name;
+        const upstream = `${original.charAt(0).toUpperCase()}${original.slice(1)}`;
+        ctx.toolNameMap[upstream] = original;
+      }
+    }
 
     // Robust idempotence: verify BOTH identity prefix AND billing header are present
     // EXACTLY ONCE, and all tools carry the mcp_ prefix.  Do not trust the billing
@@ -209,9 +222,9 @@ class AnthropicProvider {
     return isBuffer ? Buffer.from(shaped) : shaped;
   }
 
-  transformResponse(response, account) {
+  transformResponse(response, account, ctx = {}) {
     if (!this._shapeClaudeCodeRequest || account.type !== 'oauth') return response;
-    return transformResponseStream(response);
+    return transformResponseStream(response, ctx.toolNameMap);
   }
 }
 

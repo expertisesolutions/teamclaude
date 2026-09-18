@@ -114,6 +114,33 @@ configureProviders({ upstream: 'http://127.0.0.1:1', shapeClaudeCodeRequest: tru
   ok('original mcp_Bash name not present after strip', !bodyText.includes('"name":"mcp_Bash"'));
 }
 
+// ── Exact inbound tool-name case survives OAuth shaping ──────────────────────
+{
+  const account = { type: 'oauth', credential: 'pool-bearer-xyz' };
+  const ctx = {};
+  const bodyStr = JSON.stringify({
+    model: 'claude-haiku-4-5',
+    messages: [{ role: 'user', content: 'read it' }],
+    tools: [
+      { name: 'Read', description: 'Claude Code read', input_schema: { type: 'object' } },
+      { name: 'bash', description: 'OpenCode bash', input_schema: { type: 'object' } },
+    ],
+  });
+  anthropic.prepareRequestBody(bodyStr, account, ctx);
+
+  const pascalSse = `event: content_block_start\ndata: {"type":"content_block_start","content_block":{"type":"tool_use","name":"mcp_Read"}}\n\n`;
+  const pascalRes = new Response(pascalSse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  const pascalText = await anthropic.transformResponse(pascalRes, account, ctx).text();
+  ok('native Claude Code tool name preserves PascalCase after response shaping',
+    pascalText.includes('"name": "Read"'));
+
+  const lowerSse = `event: content_block_start\ndata: {"type":"content_block_start","content_block":{"type":"tool_use","name":"mcp_Bash"}}\n\n`;
+  const lowerRes = new Response(lowerSse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  const lowerText = await anthropic.transformResponse(lowerRes, account, ctx).text();
+  ok('OpenCode tool name preserves lowercase after response shaping',
+    lowerText.includes('"name": "bash"'));
+}
+
 // ── Flag OFF: full no-op ──────────────────────────────────────────────────────
 configureProviders({ upstream: 'http://127.0.0.1:1', shapeClaudeCodeRequest: false });
 {
