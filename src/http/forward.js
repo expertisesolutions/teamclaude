@@ -245,6 +245,15 @@ function nonRetryableResponse(upstreamRes, body) {
   return { status: upstreamRes.status, headers, body };
 }
 
+function isOAuthOrgNotAllowed(body) {
+  try {
+    const parsed = JSON.parse(body.toString('utf8'));
+    return parsed?.error?.details?.error_code === 'oauth_not_allowed_for_organization';
+  } catch {
+    return false;
+  }
+}
+
 function sendNonRetryableResponse(res, response) {
   if (res.destroyed || res.headersSent || res.writableEnded) return;
   res.writeHead(response.status, response.headers);
@@ -266,6 +275,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   if (retryCount === 0) {
     ctx.excludedAccountIndexes = new Set();
     ctx.nonRetryable429 = null;
+    ctx.oauthOrgForbidden = null;
     ctx.retryable429Seen = false;
     // Per-request AbortController: disconnect OR upstreamRequestTimeoutSec OR shutdown.
     // Shared across the retry chain (ctx persists retries); only created once.
@@ -323,6 +333,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // tried once. Return the last explicit upstream error before entering HOLD.
     if (ctx.nonRetryable429 && !ctx.retryable429Seen) {
       return sendNonRetryableResponse(res, ctx.nonRetryable429);
+    }
+    if (ctx.oauthOrgForbidden) {
+      return sendNonRetryableResponse(res, ctx.oauthOrgForbidden);
     }
     // D1DX patch (D-1741): all accounts throttled at selection time — HOLD the
     // inference request and poll for one to free up, instead of returning a 429
@@ -517,6 +530,25 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       return holdForThrottle(req, res, body, accountManager, upstream, hooks, reqId, ctx, logDir);
     }
     // --- end D1DX 429 patch ---
+
+    if (upstreamRes.status === 403) {
+      const responseBody = Buffer.from(await upstreamRes.clone().arrayBuffer());
+      if (isOAuthOrgNotAllowed(responseBody)) {
+        account.status = 'error';
+        ctx.oauthOrgForbidden = nonRetryableResponse(upstreamRes, responseBody);
+        ctx.excludedAccountIndexes.add(account.index);
+        await upstreamRes.body?.cancel();
+        console.log(`[TeamClaude] OAuth organization denied for "${account.name}" — marking error and failing over`);
+        if (logDir) {
+          logSections.push(`=== RESPONSE 403 — "${account.name}" OAuth organization denied, failing over ===\n${formatHeaders(upstreamRes.headers)}`);
+        }
+        if (retryCount < maxRetries && !res.headersSent) {
+          return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir);
+        }
+        if (logDir) writeRequestLog(logDir, reqId, logSections);
+        return sendNonRetryableResponse(res, ctx.oauthOrgForbidden);
+      }
+    }
 
     // --- D1DX patch (D-1642 + D-1647): server-side 5xx → hold-and-backoff.
     // 529/500/502/503 are transient, (mostly) global Anthropic server-side
