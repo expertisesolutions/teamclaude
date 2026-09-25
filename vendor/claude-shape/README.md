@@ -12,8 +12,9 @@ plus the header/signing helpers).
 
 The upstream build is plain `tsc` output, **not** a single-file bundle:
 `index.js` statically imports its sibling modules with relative paths
-(`./transforms.js`, `./betas.js`, `./credentials.js`, `./keychain.js`,
-`./logger.js`, `./model-config.js`, `./signing.js`). All of them must be
+(`./transforms.js`, `./betas.js`, `./credentials.js`, `./http.js`,
+`./keychain.js`, `./logger.js`, `./model-config.js`, `./refresh-backoff.js`,
+`./refresh-lock.js`, `./signing.js`). All of them must be
 vendored together or `index.js` fails to resolve. The build has no
 `node_modules` runtime dependencies (only relative + `node:` builtin imports),
 so this set of `.js` files is self-contained.
