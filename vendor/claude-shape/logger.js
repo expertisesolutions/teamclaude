@@ -56,8 +56,7 @@ function redactValue(key, value) {
         return "REDACTED";
     }
     if (key === "accessToken") {
-        const prefix = value.slice(0, 8);
-        return `${prefix}...REDACTED`;
+        return "REDACTED";
     }
     if (JWT_PATTERN.test(value)) {
         return `${value.slice(0, 8)}...REDACTED`;
