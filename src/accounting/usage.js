@@ -8,6 +8,7 @@
 //   • covered by tree.test, capacity.test (burn), fleet.test.
 
 import { CACHE_WRITE_5M_MULT, CACHE_WRITE_1H_MULT, CACHE_READ_MULT } from './pricing.js';
+import { recordTokens } from './metrics.js';
 
 // Add `tokens` to the account's current hour bucket; prune buckets older than 7d.
 export function recordBurn(mgr, account, tokens) {
@@ -32,7 +33,8 @@ export function burnWindow(mgr, account, hours) {
 // carries input_tokens (uncached) + cache tokens + the model; message_delta carries
 // output_tokens only — so the model is remembered on the binding from message_start
 // and reused for the output-side cost. opts: { cacheCreate5m, cacheCreate1h,
-// cacheRead, model }.
+// cacheRead, model, metricsModel }. metricsModel (set per request by http/sse) only
+// labels the Prometheus token counters; it never affects pricing or attribution.
 export function updateUsage(mgr, accountIndex, inputTokens, outputTokens, sessionId = null, opts = {}) {
   const account = mgr.accounts[accountIndex];
   if (!account) return;
@@ -63,6 +65,9 @@ export function updateUsage(mgr, accountIndex, inputTokens, outputTokens, sessio
     + (outputTokens || 0) * price.out
   ) / 1e6;
   account.usage.totalCost = (account.usage.totalCost || 0) + cost;
+
+  recordTokens(mgr, account, opts.metricsModel ?? model,
+    { input: inputTokens, cacheCreate5m, cacheCreate1h, cacheRead, output: outputTokens });
 
   // Per-session attribution for the live dashboard. Only attributes when the
   // session still has a binding.
