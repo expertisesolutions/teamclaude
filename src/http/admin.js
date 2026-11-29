@@ -3,7 +3,8 @@
 // the top auth gate (http/server.js) protects them exactly like inference
 // (localhost exempt, remote needs the proxy key).
 //
-// Today's endpoints (all D1DX): status · capacity · deck · warm. The endpoint-
+// Today's endpoints (all D1DX): status · capacity · deck · warm · metrics
+// (Prometheus text, accounting/metrics). The endpoint-
 // first ops plan (architecture-v3 §8) lands the rest HERE — reload (DL-2931),
 // enable/disable/remove/re-auth (DL-2546), refresh-all (DL-3017), drop-request
 // /reaper (DL-3021). Keep this dispatcher flat and additive: one guarded branch
@@ -12,6 +13,7 @@
 //   test/deck-snapshot.test.mjs (the AccountManager snapshots these serve).
 
 import { BUILD } from '../version.js';
+import { renderPrometheus } from '../accounting/metrics.js';
 
 /**
  * Handle an ops-surface request. Returns true if the URL matched an admin route
@@ -33,6 +35,14 @@ export async function handleAdminRoute(req, res, { accountManager, config, upstr
   if (req.method === 'GET' && (req.url === '/teamclaude/capacity' || req.url === '/capacity')) {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(accountManager.computeCapacity(), null, 2));
+    return true;
+  }
+
+  // Prometheus text format 0.0.4: per-model token counters + quota/state gauges.
+  // Real account names; gated by the top auth check like /status.
+  if (req.method === 'GET' && req.url === '/teamclaude/metrics') {
+    res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' });
+    res.end(renderPrometheus(accountManager));
     return true;
   }
 

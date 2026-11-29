@@ -6,9 +6,14 @@
 //   • extractUsageFromBody — the non-streamed equivalent for a buffered JSON body.
 // Written by the forward path (http/forward.js), read by accounting/* via the
 // AccountManager it is handed. No req/res routing, no account selection.
+// Per-request state (reqState) keeps the message_start model so the output tokens
+// of message_delta are attributed to it in the Prometheus counters (accounting/metrics).
 //   covered by: the streaming path is driven through http/forward.js in
 //   test/all-throttled-hold.test.mjs; the usage math is exercised via the
-//   deck/ledger/tree suites (updateUsage rollups).
+//   deck/ledger/tree suites (updateUsage rollups); the metrics attribution in
+//   test/prometheus-metrics.test.mjs.
+
+import { recordResponse } from '../accounting/metrics.js';
 
 /**
  * Stream an SSE response to the client, parsing usage data along the way.
@@ -17,6 +22,7 @@ export async function streamResponse(webStream, res, accountIndex, accountManage
   const reader = webStream.getReader();
   const decoder = new TextDecoder();
   let sseBuffer = '';
+  const reqState = { model: null };
 
   try {
     while (true) {
@@ -40,7 +46,7 @@ export async function streamResponse(webStream, res, accountIndex, accountManage
       sseBuffer = events.pop(); // keep incomplete event
 
       for (const event of events) {
-        parseSSEUsage(event, accountIndex, accountManager, sessionId, provider);
+        parseSSEUsage(event, accountIndex, accountManager, sessionId, provider, reqState);
       }
 
       // Handle backpressure — also bail out if client disconnects,
@@ -56,7 +62,7 @@ export async function streamResponse(webStream, res, accountIndex, accountManage
 
     // Parse any remaining buffer
     if (sseBuffer.trim()) {
-      parseSSEUsage(sseBuffer, accountIndex, accountManager, sessionId, provider);
+      parseSSEUsage(sseBuffer, accountIndex, accountManager, sessionId, provider, reqState);
     }
   } finally {
     // Cancel upstream reader to stop consuming data nobody needs
@@ -65,7 +71,7 @@ export async function streamResponse(webStream, res, accountIndex, accountManage
   }
 }
 
-export function parseSSEUsage(event, accountIndex, accountManager, sessionId = null, provider = null) {
+export function parseSSEUsage(event, accountIndex, accountManager, sessionId = null, provider = null, reqState = null) {
   const dataLine = event.split('\n').find(l => l.startsWith('data: '));
   if (!dataLine) return;
 
@@ -77,12 +83,16 @@ export function parseSSEUsage(event, accountIndex, accountManager, sessionId = n
     // binding remembers it).
     if (data.type === 'message_start' && data.message?.usage) {
       const u = provider.parseUsage(data.message.usage);
+      const model = data.message.model || null;
+      if (reqState) reqState.model = model;
+      recordResponse(accountManager, accountManager.accounts[accountIndex], model);
       accountManager.updateUsage(
         accountIndex, u.inputTokens, 0, sessionId,
-        { cacheCreate5m: u.cacheCreate5m, cacheCreate1h: u.cacheCreate1h, cacheRead: u.cacheRead, model: data.message.model || null },
+        { cacheCreate5m: u.cacheCreate5m, cacheCreate1h: u.cacheCreate1h, cacheRead: u.cacheRead, model, metricsModel: model },
       );
     } else if (data.type === 'message_delta' && data.usage) {
-      accountManager.updateUsage(accountIndex, 0, provider.parseUsage(data.usage).outputTokens, sessionId);
+      accountManager.updateUsage(accountIndex, 0, provider.parseUsage(data.usage).outputTokens, sessionId,
+        { metricsModel: reqState?.model ?? null });
     }
   } catch {
     // not valid JSON, skip
@@ -94,9 +104,10 @@ export function extractUsageFromBody(buffer, accountIndex, accountManager, sessi
     const json = JSON.parse(buffer.toString());
     if (json.usage) {
       const u = provider.parseUsage(json.usage);
+      recordResponse(accountManager, accountManager.accounts[accountIndex], json.model);
       accountManager.updateUsage(
         accountIndex, u.inputTokens, u.outputTokens, sessionId,
-        { cacheCreate5m: u.cacheCreate5m, cacheCreate1h: u.cacheCreate1h, cacheRead: u.cacheRead, model: json.model || null },
+        { cacheCreate5m: u.cacheCreate5m, cacheCreate1h: u.cacheCreate1h, cacheRead: u.cacheRead, model: json.model || null, metricsModel: json.model || null },
       );
     }
   } catch {
