@@ -10,6 +10,7 @@
 import { registerProvider } from './provider.js';
 import { modelFamily } from '../model.js';
 import { buildRequestHeaders, prepareClaudeRequest, transformResponseStream, SYSTEM_IDENTITY_PREFIX } from '../../vendor/claude-shape/index.js';
+import { applyPromptCache, parsePromptCacheTtl } from './prompt-cache.js';
 
 const DEFAULT_BASE_URL = 'https://api.anthropic.com';
 
@@ -26,6 +27,7 @@ class AnthropicProvider {
     // config at boot via configure(); the literal is the fallback.
     this.defaultBaseUrl = DEFAULT_BASE_URL;
     this._shapeClaudeCodeRequest = false;
+    this._promptCacheTtl = null;
   }
 
   // Fold the deployment's `upstream` config into the default origin (createProxyServer
@@ -33,6 +35,7 @@ class AnthropicProvider {
   configure(config) {
     if (config && config.upstream) this.defaultBaseUrl = config.upstream;
     if (config) this._shapeClaudeCodeRequest = config.shapeClaudeCodeRequest === true;
+    if (config) this._promptCacheTtl = parsePromptCacheTtl(config.promptCacheTtl);
   }
 
   // Upstream origin for this account. Honors the D-2655 per-account `upstream`
@@ -164,7 +167,31 @@ class AnthropicProvider {
     return headers;
   }
 
+  // Shape (OAuth + flag), then add prompt-cache breakpoints (promptCacheTtl). Both
+  // steps are idempotent, so a retry that re-runs this is a no-op.
   prepareRequestBody(body, account, ctx = {}) {
+    return this._applyPromptCache(this._shapeRequestBody(body, account, ctx), account, ctx);
+  }
+
+  // Only a POST /v1/messages (not count_tokens) to Anthropic itself: an account with
+  // its own `upstream` (the D-2655 leg) speaks to a third-party API, left untouched.
+  // No ctx.reqPath (the warmer) → no marks.
+  _applyPromptCache(body, account, ctx) {
+    if (!this._promptCacheTtl || account.upstream) return body;
+    if (ctx.reqMethod !== 'POST' || typeof ctx.reqPath !== 'string') return body;
+    if (ctx.reqPath.split('?')[0] !== '/v1/messages') return body;
+    const isBuffer = Buffer.isBuffer(body);
+    const bodyStr = isBuffer ? body.toString() : (typeof body === 'string' ? body : null);
+    if (bodyStr === null) return body;
+    let parsed;
+    try { parsed = JSON.parse(bodyStr); } catch { return body; }
+    const marked = applyPromptCache(parsed, this._promptCacheTtl);
+    if (marked === parsed) return body;
+    const out = JSON.stringify(marked);
+    return isBuffer ? Buffer.from(out) : out;
+  }
+
+  _shapeRequestBody(body, account, ctx) {
     if (!this._shapeClaudeCodeRequest || account.type !== 'oauth') return body;
     const isBuffer = Buffer.isBuffer(body);
     const bodyStr = isBuffer ? body.toString() : (typeof body === 'string' ? body : null);

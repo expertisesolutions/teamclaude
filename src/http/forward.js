@@ -436,6 +436,8 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       }
     } catch { /* non-JSON body — forward unchanged */ }
   }
+  ctx.reqMethod = req.method; // prompt-cache gate: POST /v1/messages only
+  ctx.reqPath = req.url;
   outBody = provider.prepareRequestBody(outBody, account, ctx); // §7b: billing entry + mcp_ prefix after mapModel rewrite
   if (outBody !== body) {
     for (const k of Object.keys(headers)) {
