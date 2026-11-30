@@ -70,12 +70,8 @@ function asBlocks(content) {
   return Array.isArray(content) ? content : null;
 }
 
-/**
- * Add prompt-cache breakpoints to a parsed Messages-API body.
- * @param {object} parsed  JSON.parse output of a /v1/messages body
- * @param {'5m'|'1h'|null} ttl  null → disabled (returns `parsed`)
- * @returns {object} `parsed` when unchanged, else a new body
- */
+// Add prompt-cache breakpoints to a parsed /v1/messages body. ttl: '5m' | '1h' |
+// null (disabled). Returns `parsed` itself when unchanged, else a new body.
 export function applyPromptCache(parsed, ttl) {
   if (!ttl || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return parsed;
   if (hasAnyMark(parsed)) return parsed;
