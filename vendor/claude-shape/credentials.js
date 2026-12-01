@@ -6,6 +6,7 @@ import { PRIMARY_SERVICE, readAllClaudeAccounts, refreshAccount, writeBackCreden
 import { resetExcludedBetas } from "./betas.js";
 import { fetchWithRetry } from "./http.js";
 import { log } from "./logger.js";
+import { getUserAgent } from "./model-config.js";
 import { classifyRefreshFailure, clearRefreshOutcome, getRefreshCooldownUntil, getRefreshFailureKind, isRefreshCooldownActive, noteRefreshTerminal, noteRefreshTransient, } from "./refresh-backoff.js";
 import { acquireRefreshLock } from "./refresh-lock.js";
 const CREDENTIAL_CACHE_TTL_MS = 30_000;
@@ -42,6 +43,16 @@ export function refreshAccountsList() {
     }
     allAccounts = fresh;
     return allAccounts;
+}
+/**
+ * The account a specific credential belongs to. Callers holding a credential
+ * of their own must resolve through this rather than {@link getActiveAccount},
+ * whose answer is process-wide and only tracks the most recent `/connect`.
+ * Returns null once an account is gone from the store, so the caller falls
+ * back to what it was handed instead of another account's token.
+ */
+export function getAccountBySource(source) {
+    return allAccounts.find((account) => account.source === source) ?? null;
 }
 export function getActiveAccount() {
     if (allAccounts.length === 0)
@@ -225,7 +236,11 @@ export async function refreshViaOAuthDetailed(refreshToken, timeoutMs = OAUTH_TI
         log("refresh_started", { source: "oauth" });
         const response = await fetchWithRetry(OAUTH_TOKEN_URL, {
             method: "POST",
-            headers: { "Content-Type": "application/x-www-form-urlencoded" },
+            headers: {
+                "Content-Type": "application/x-www-form-urlencoded",
+                // OpenCode's default User-Agent can trigger a 429 at the token endpoint.
+                "User-Agent": getUserAgent(),
+            },
             body: body.toString(),
             signal: controller.signal,
         });
@@ -445,6 +460,15 @@ export async function refreshIfNeeded(account, thresholdMs = 60_000) {
     finally {
         inFlightRefreshes.delete(target.source);
     }
+}
+/**
+ * Rotate the account's tokens now, however long they have left. Goes through
+ * refreshIfNeeded, so it joins an in-flight exchange and takes the
+ * cross-process lock: OpenCode's own refresh callback and the request path
+ * can't both spend the same refresh token.
+ */
+export function rotateAccountCredentials(account) {
+    return refreshIfNeeded(account, Number.POSITIVE_INFINITY);
 }
 /**
  * Re-read the account's own source and adopt a token another OpenCode instance
@@ -778,8 +802,7 @@ export function reloadActiveAccount() {
  * On success the account, its source, and the cache are all updated.
  * The refresh function is injectable for tests.
  */
-export async function forceRefreshActiveAccount(refresh = refreshViaOAuth) {
-    const account = getActiveAccount();
+export async function forceRefreshActiveAccount(refresh = refreshViaOAuth, account = getActiveAccount()) {
     if (!account?.credentials.refreshToken)
         return null;
     // These tokens belong to another account: exchanging them here would
@@ -824,8 +847,7 @@ export function invalidateCredentialCache() {
         log("cache_invalidated", { source: account.source });
     }
 }
-export async function getCachedCredentials() {
-    const account = getActiveAccount();
+export async function getCachedCredentials(account = getActiveAccount()) {
     if (!account)
         return null;
     const now = Date.now();
@@ -882,11 +904,11 @@ function sleepAbortable(ms, signal) {
  * failure (dead refresh token) or when the wait budget is exhausted, so the
  * caller can decide between a retryable response and a hard error.
  */
-export async function getCredentialsWithBackoff(opts = {}) {
-    const first = await getCachedCredentials();
+export async function getCredentialsWithBackoff(opts = {}, account = getActiveAccount()) {
+    const first = await getCachedCredentials(account);
     if (first)
         return first;
-    const source = getActiveAccount()?.source;
+    const source = account?.source;
     // No active account means no in-progress refresh could ever produce a token,
     // so waiting is pointless — fail fast instead of spinning the wait budget.
     if (!source)
@@ -908,7 +930,7 @@ export async function getCredentialsWithBackoff(opts = {}) {
         await sleep(Math.round(pollMs * (0.5 + rng() * 0.5)), opts.signal);
         if (opts.signal?.aborted)
             return null;
-        const creds = await getCachedCredentials();
+        const creds = await getCachedCredentials(account);
         if (creds)
             return creds;
         if (source && getRefreshFailureKind(source) === "terminal")
@@ -922,8 +944,8 @@ export async function getCredentialsWithBackoff(opts = {}) {
  * deciding between a retryable response and a hard "re-authenticate" error.
  * An active cooldown implies a transient failure.
  */
-export function getActiveRefreshFailureKind() {
-    const source = getActiveAccount()?.source;
+export function getActiveRefreshFailureKind(account = getActiveAccount()) {
+    const source = account?.source;
     if (!source)
         return null;
     const kind = getRefreshFailureKind(source);
@@ -931,8 +953,7 @@ export function getActiveRefreshFailureKind() {
         return "transient";
     return kind;
 }
-export function reloadCredentialsFromSource() {
-    const account = getActiveAccount();
+export function reloadCredentialsFromSource(account = getActiveAccount()) {
     if (!account)
         return null;
     let reloaded;

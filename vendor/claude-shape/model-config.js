@@ -1,5 +1,5 @@
 export const config = {
-    ccVersion: "2.1.280",
+    ccVersion: "2.1.330",
     baseBetas: [
         "claude-code-20250219",
         "oauth-2025-04-20",
@@ -50,5 +50,9 @@ export function getModelOverride(modelId) {
             return override;
     }
     return null;
+}
+export function getUserAgent() {
+    return (process.env.ANTHROPIC_USER_AGENT ??
+        `claude-cli/${process.env.ANTHROPIC_CLI_VERSION ?? config.ccVersion} (external, sdk-cli)`);
 }
 //# sourceMappingURL=model-config.js.map

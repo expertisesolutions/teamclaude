@@ -1,6 +1,15 @@
 // test/prompt-cache.test.mjs
 // Opt-in prompt-caching breakpoints (promptCacheTtl '5m' | '1h'). No network:
 // the e2e block uses a local fake upstream on an ephemeral port.
+//
+// Vendor v3.0.1 precedence (opencode-claude-auth): transformBody marks
+// prompt caching itself in the first-party Claude Code 2.1.330 shape (last
+// custom tool, relocated-system boundary, previous-message boundary, plus a
+// top-level cache_control field, all 5m ephemeral) whenever the input carries
+// no marks. The gateway's applyPromptCache is client-managed (skips any body
+// with pre-existing marks), so on shaped OAuth requests the vendor's marks win
+// and promptCacheTtl only applies to unshaped requests (apikey accounts, or
+// OAuth with shapeClaudeCodeRequest off).
 import http from 'node:http';
 import { isDeepStrictEqual } from 'node:util';
 import { applyPromptCache, parsePromptCacheTtl } from '../src/providers/prompt-cache.js';
@@ -184,8 +193,15 @@ const MSG = { reqMethod: 'POST', reqPath: '/v1/messages?beta=true' };
   const sp = JSON.parse(shaped.toString());
   ok('reshaped path: returns Buffer', Buffer.isBuffer(shaped));
   ok('reshaped path: billing header present', sp.system.some(e => e.text?.startsWith('x-anthropic-billing-header')));
-  ok('reshaped path: 3 marks (tool, system tail, message tail)', collectMarks(sp).length === 3 &&
-    !!sp.tools.at(-1).cache_control && !!sp.system.at(-1).cache_control && !!sp.messages.at(-1).content.at(-1).cache_control);
+  // Vendor v3.0.1 marks the cache boundaries itself (first-party shape): last
+  // custom tool, the relocated-system boundary in the first user message, and
+  // the previous-message boundary; system (billing + identity) stays unmarked.
+  ok('reshaped path: 3 vendor marks (last tool, relocated-system boundary, previous-message boundary)',
+    collectMarks(sp).length === 3 &&
+    !!sp.tools.at(-1).cache_control &&
+    !!sp.messages[0].content[1].cache_control &&
+    !!sp.messages[1].content.at(-1).cache_control);
+  ok('reshaped path: top-level cache_control {ephemeral}', isDeepStrictEqual(sp.cache_control, E5));
   ok('reshaped path: billing block (system[0]) unmarked', !sp.system[0].cache_control);
 
   // Canonical early-return path: shape WITHOUT cache first, then feed the canonical body.
@@ -195,7 +211,10 @@ const MSG = { reqMethod: 'POST', reqPath: '/v1/messages?beta=true' };
   ok('fixture: shape-only pass is canonical (2nd pass ===)', shapeOnly.prepareRequestBody(canonical, OAUTH, { ...MSG }) === canonical);
   const early = JSON.parse(p.prepareRequestBody(canonical, OAUTH, { ...MSG }));
   ok('canonical early-return path: 3 marks', collectMarks(early).length === 3);
-  ok('canonical early-return path: semantic content unchanged', isDeepStrictEqual(stripMarks(early), JSON.parse(canonical)));
+  // Strip marks on BOTH sides: the vendor v3.0.1 shape already carries marks in
+  // `canonical`, and the semantic content (everything except cache_control)
+  // must be unchanged by the early return.
+  ok('canonical early-return path: semantic content unchanged', isDeepStrictEqual(stripMarks(early), stripMarks(JSON.parse(canonical))));
 
   const again = p.prepareRequestBody(shaped, OAUTH, { ...MSG });
   ok('retry re-run on prepared body is a no-op (same Buffer)', again === shaped);
@@ -259,9 +278,17 @@ function post(port, path, payload) {
   const [m, ct] = up.seen;
   const mp = JSON.parse(m.body);
   ok('e2e: both reached upstream', s1 === 200 && s2 === 200 && up.seen.length === 2);
-  ok('e2e /v1/messages: 3 marks with ttl 1h', collectMarks(mp).length === 3 && collectMarks(mp).every(x => isDeepStrictEqual(x.cc, E1)));
+  // Shaped OAuth request: the vendor's first-party marks (5m ephemeral, 3 block
+  // boundaries + top-level field) are what reaches upstream; promptCacheTtl
+  // '1h' is deferred to the vendor (see header).
+  ok('e2e /v1/messages: 3 vendor marks, 5m, + top-level field',
+    collectMarks(mp).length === 3 &&
+    collectMarks(mp).every(x => isDeepStrictEqual(x.cc, E5)) &&
+    isDeepStrictEqual(mp.cache_control, E5));
   ok('e2e /v1/messages: content-length matches marked body', Number(m.headers['content-length'] ?? Buffer.byteLength(m.body)) === Buffer.byteLength(m.body));
-  ok('e2e count_tokens: no marks', collectMarks(JSON.parse(ct.body)).length === 0);
+  // count_tokens is shaped by the gateway like any OAuth request (pre-existing
+  // behavior), so since vendor v3.0.1 it carries the vendor's marks too.
+  ok('e2e count_tokens: vendor marks present (shaped like /v1/messages)', collectMarks(JSON.parse(ct.body)).length === 3);
   server.close();
   up.srv.close();
 }
