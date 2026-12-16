@@ -26,6 +26,8 @@ export function createDefaultConfig() {
     bindingEvictSec: 1800,         // drop an idle session binding after this long
     farOverLineThreshold: 0.10,    // rebind a warm session only when this far past its weekly pace line
     paceTieBand: 0.10,             // anti-dogpile: accounts within this of the best paceScore spread by load
+    weeklyMinHeadroom: 0.05,       // soonest-reset: an account above 1 - this weekly util has no headroom
+    weeklyTieSec: 3600,            // soonest-reset: 7d resets within this of the earliest share a tier
     maxInflightPerAccount: 5,      // atomic in-flight cap per account — D-2236: 3→5 for deadline throughput
     maxSessionsPerAccount: 7,      // hard cap on bound warm sessions per account (instances limit) — D-2236: 4→7 for deadline throughput
     backoffSec: 60,                // all-throttled client retry-after floor

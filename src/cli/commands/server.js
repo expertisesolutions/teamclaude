@@ -53,6 +53,9 @@ export async function serverCommand() {
     // accounts so their base-5h budget stays free to serve Fable. Bind-time; fallback-safe.
     reserveFableHeadroom: config.reserveFableHeadroom ?? true,
     fableReserveHeadroomFloor: config.fableReserveHeadroomFloor ?? 0.10,
+    // Soonest-weekly-reset selection: weekly headroom floor + reset tie window.
+    weeklyMinHeadroom: config.weeklyMinHeadroom ?? 0.05,
+    weeklyTieSec: config.weeklyTieSec ?? 3600,
     // 429 handling — reactive-only bench
     backoffSec: config.backoffSec ?? 60,           // all-throttled client retry-after floor
     allThrottledCapSec: config.allThrottledCapSec ?? 600,

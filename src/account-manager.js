@@ -16,6 +16,7 @@ import { sweepAll as benchSweepAll, clearExpiredQuotas as benchClearExpiredQuota
 import { updateQuota as quotaUpdateQuota, applyProbeUsage as quotaApplyProbeUsage } from './core/quota.js';
 import { allThrottledBackoff as holdAllThrottledBackoff } from './core/hold-policy.js';
 import { modelEffortTag } from './model.js';
+import { weeklyHeadroom as weeklyWeeklyHeadroom, weeklyResetKey as weeklyWeeklyResetKey, firstWeeklyTier as weeklyFirstWeeklyTier } from './core/weekly.js';
 
 // D1DX (D-1728): D1DX session presence registry — used only to resolve a
 // session emoji for log/TUI display. Best-effort; never load-bearing for routing.
@@ -79,6 +80,14 @@ export class AccountManager {
     // farOverLineThreshold = control law #6: a warm session is rebound for pacing
     // ONLY when its account is this far past its weekly line (cache yields late).
     this.farOverLineThreshold = opts.farOverLineThreshold ?? 0.10;
+    // Soonest-weekly-reset selection (core/weekly.js). selectionStrategy stays 'pace'
+    // by default here so library callers + existing tests are unchanged; the server
+    // passes the configured value. weeklyMinHeadroom: an account with unified7d above
+    // 1 - this has no weekly headroom. weeklyTieMs: accounts whose 7d resets fall
+    // within this of the earliest one share a tier.
+    this.selectionStrategy = opts.selectionStrategy ?? 'pace';
+    this.weeklyMinHeadroom = opts.weeklyMinHeadroom ?? 0.05;
+    this.weeklyTieMs = (opts.weeklyTieSec ?? 3600) * 1000;
     // Anti-dogpile (D-2104 hardening): without these, a concurrent burst all
     // picks the single most-behind account and 429s it (thundering herd).
     // paceTieBand: accounts within this of the best paceScore are "equally
@@ -228,6 +237,11 @@ export class AccountManager {
   // DL-3563: is this account reserved for Fable (still holds premium 7d_oi headroom)? A
   // non-premium request avoids reserved accounts (core/selection.js).
   _isFableReserved(account) { return selIsFableReserved(this, account); }
+
+  // Soonest-weekly-reset helpers (core/weekly.js) — the only route core modules use.
+  _weeklyHeadroom(account) { return weeklyWeeklyHeadroom(account, this.weeklyMinHeadroom); }
+  _weeklyResetKey(account, now) { return weeklyWeeklyResetKey(account, now); }
+  _firstWeeklyTier(list, now) { return weeklyFirstWeeklyTier(list, now, this.weeklyTieMs); }
 
   // Does this request need a premium account — executor OR advisor model premium
   // (DL-2841 advisor-aware premium skip)? (core/bench.js).
@@ -753,6 +767,7 @@ export class AccountManager {
     return {
       currentAccount: this.accounts[this.currentIndex]?.name,
       switchThreshold: this.switchThreshold,
+      selectionStrategy: this.selectionStrategy,     // 'soonest-reset' | 'pace'
       capacity: this.computeCapacity(),              // D1DX (D-2179): pool capacity verdict
       system: this.systemSnapshot(),                 // D1DX (D-1728 S8): proxy + host resources
       sessionBindings: this.sessionBindingSummary(), // D1DX (D-1728): live session→account map
