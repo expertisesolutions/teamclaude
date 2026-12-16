@@ -7,6 +7,11 @@
 //     pace-controller.test, selection.test.
 //   • apikey = strict last resort (OAuth always preferred; yield-back on OAuth
 //     recovery) — covered by selection.test, all-throttled-hold.test.
+//   • soonest-reset (mgr.selectionStrategy 'soonest-reset'): pick from the first
+//     weekly-reset tier among candidates with weekly headroom (load tie-break inside
+//     the tier; pace when none has headroom); the sticky path moves when the current
+//     account loses headroom or another resets > weeklyTieMs sooner. Weekly helpers
+//     come through mgr._weekly* — covered by soonest-reset.test.
 
 // Best available account (sticky while the current one is preferred). Returns null
 // only if every account is hard-capped / throttled with no reset yet.
@@ -18,11 +23,24 @@ export function getActiveAccount(mgr, opts = {}) {
   if (mgr._didBootSelect && current && mgr._isUsable(current)
       && !mgr._apikeyShouldYield(current)
       && !(mgr._premiumRequested(opts) && mgr._premiumRejected(current))) {
-    return current; // stay cache-warm
+    if (mgr.selectionStrategy !== 'soonest-reset') return current; // stay cache-warm
+    // Soonest-reset: move only when the current account lost weekly headroom or the
+    // picker's choice resets more than the tie window sooner.
+    const now = Date.now();
+    const best = mgr._pickAccountForBinding(opts);
+    const better = !!best && best !== current && mgr._weeklyHeadroom(best);
+    if (better && (!mgr._weeklyHeadroom(current)
+        || mgr._weeklyResetKey(best, now) < mgr._weeklyResetKey(current, now) - mgr.weeklyTieMs)) {
+      return mgr._switchTo(best, `account "${best.name}" (soonest weekly reset)`);
+    }
+    return current;
   }
   mgr._didBootSelect = true;
   const chosen = mgr._pickAccountForBinding(opts);
-  if (chosen) mgr._switchTo(chosen, `account "${chosen.name}" (pace: behind weekly line)`);
+  if (chosen) {
+    const why = mgr.selectionStrategy === 'soonest-reset' ? 'soonest weekly reset' : 'pace: behind weekly line';
+    mgr._switchTo(chosen, `account "${chosen.name}" (${why})`);
+  }
   return chosen;
 }
 
@@ -117,13 +135,21 @@ export function pickAccountForBinding(mgr, { allowApikey = false, model = null, 
   // Hard session cap (instances limit) — a burst spills beyond maxSessionsPerAccount.
   const underSession = capped.filter(a => (counts[a.index] || 0) < mgr.maxSessionsPerAccount);
   const pool = underSession.length ? underSession : capped;
-  const best = pool.reduce((m, a) => Math.max(m, mgr._paceScore(a)), -Infinity);
-  const band = pool.filter(a => best - mgr._paceScore(a) <= mgr.paceTieBand);
-  return band.reduce((b, a) => {
+  // Load tie-break: fewest warm sessions, then fewest in-flight.
+  const leastLoaded = (list) => list.reduce((b, a) => {
     const ca = counts[a.index] || 0, cb = counts[b.index] || 0;
     if (ca !== cb) return ca < cb ? a : b;
     return (a._inflight || 0) < (b._inflight || 0) ? a : b;
-  }, band[0]);
+  }, list[0]);
+  // Soonest-reset: the first weekly-reset tier among accounts with weekly headroom;
+  // no headroom anywhere → fall through to pace.
+  if (mgr.selectionStrategy === 'soonest-reset') {
+    const room = pool.filter(a => mgr._weeklyHeadroom(a));
+    if (room.length) return leastLoaded(mgr._firstWeeklyTier(room, Date.now()));
+  }
+  const best = pool.reduce((m, a) => Math.max(m, mgr._paceScore(a)), -Infinity);
+  const band = pool.filter(a => best - mgr._paceScore(a) <= mgr.paceTieBand);
+  return leastLoaded(band);
 }
 
 // DL-3563 — is this account currently RESERVED for Fable? True when it still holds

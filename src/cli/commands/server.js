@@ -9,36 +9,19 @@ import { resolveLogDir, appendOpLog, pruneOldLogs, setLogRetentionHours } from '
 import { BUILD } from '../../version.js';
 import { argValue, resolveAccounts, findConfigAccount, syncAccountsFromDisk } from '../shared.js';
 import { signalShutdown, SHUTDOWN_DRAIN_MS } from '../../http/forward.js';
+import { selectionStrategyFrom } from '../../core/weekly.js';
 
-// ── server ──────────────────────────────────────────────────
-
-export async function serverCommand() {
-  const config = await loadOrCreateConfig();
-
-  // --log-to <dir>
-  const logTo = argValue('--log-to');
-  if (logTo) config.logDir = logTo;
-
-  if (config.accounts.length === 0) {
-    console.error('No accounts configured.\n');
-    console.error('Add an account first:');
-    console.error('  teamclaude import           Import from Claude Code');
-    console.error('  teamclaude login            OAuth login via browser');
-    console.error('  teamclaude login --api      Add an API key');
-    process.exit(1);
-  }
-
-  const accounts = await resolveAccounts(config);
-  if (accounts.length === 0) {
-    console.error('No valid accounts after initialization');
-    process.exit(1);
-  }
-
-  const threshold = config.switchThreshold || 0.98;
+// Map the config to AccountManager opts. Exported for tests; no side effects.
+// Returns { opts, warning }: warning is non-null when config.selectionStrategy
+// is unknown (the caller logs it).
+export function buildManagerOpts(config) {
+  const { strategy, warning } = selectionStrategyFrom(config);
   // D1DX (D-2179): capacity-aware routing — session-sticky + least-loaded selection,
   // escalating 429 backoff, learned-cap capacity model. Defaults cover configs
   // predating the keys.
   const opts = {
+    // Account selection strategy: 'soonest-reset' (default) | 'pace'
+    selectionStrategy: strategy,
     // Cache-affinity (selection)
     cacheAffinityWindowSec: config.cacheAffinityWindowSec ?? 300,
     bindingEvictSec: config.bindingEvictSec ?? 1800,
@@ -66,6 +49,35 @@ export async function serverCommand() {
     ledgerRetentionHours: config.ledgerRetentionHours ?? 168,
     ledgerSaveSec: config.ledgerSaveSec ?? 10,
   };
+  return { opts, warning };
+}
+
+// ── server ──────────────────────────────────────────────────
+
+export async function serverCommand() {
+  const config = await loadOrCreateConfig();
+
+  // --log-to <dir>
+  const logTo = argValue('--log-to');
+  if (logTo) config.logDir = logTo;
+
+  if (config.accounts.length === 0) {
+    console.error('No accounts configured.\n');
+    console.error('Add an account first:');
+    console.error('  teamclaude import           Import from Claude Code');
+    console.error('  teamclaude login            OAuth login via browser');
+    console.error('  teamclaude login --api      Add an API key');
+    process.exit(1);
+  }
+
+  const accounts = await resolveAccounts(config);
+  if (accounts.length === 0) {
+    console.error('No valid accounts after initialization');
+    process.exit(1);
+  }
+
+  const threshold = config.switchThreshold || 0.98;
+  const { opts, warning: strategyWarning } = buildManagerOpts(config);
   const accountManager = new AccountManager(accounts, threshold, opts);
 
   // D1DX (D-1728 S6): durable per-issue usage ledger — load at startup so totals
@@ -216,6 +228,8 @@ export async function serverCommand() {
     console.log = (...a) => { appendOpLog(opLogDir, a.join(' ')); try { origLog(...a); } catch {} };
     console.error = (...a) => { appendOpLog(opLogDir, a.join(' ')); try { origErr(...a); } catch {} };
   }
+  // Logged after the tee above so the warning reaches the oplog file.
+  if (strategyWarning) console.error(`[TeamClaude] ${strategyWarning}`);
 
   // DL-2931: expose account reload to the ops surface (POST /teamclaude/accounts/
   // /reload). Built here at the composition root — the only layer that already

@@ -26,6 +26,7 @@ export function createDefaultConfig() {
     bindingEvictSec: 1800,         // drop an idle session binding after this long
     farOverLineThreshold: 0.10,    // rebind a warm session only when this far past its weekly pace line
     paceTieBand: 0.10,             // anti-dogpile: accounts within this of the best paceScore spread by load
+    selectionStrategy: 'soonest-reset', // 'soonest-reset' = prefer the account whose 7d window resets first (with headroom); 'pace' = pace-to-weekly-line
     weeklyMinHeadroom: 0.05,       // soonest-reset: an account above 1 - this weekly util has no headroom
     weeklyTieSec: 3600,            // soonest-reset: 7d resets within this of the earliest share a tier
     maxInflightPerAccount: 5,      // atomic in-flight cap per account — D-2236: 3→5 for deadline throughput
