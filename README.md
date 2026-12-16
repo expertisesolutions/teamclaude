@@ -191,6 +191,21 @@ TEAMCLAUDE_CONFIG=./my-config.json teamclaude server
 | `upstream` | Upstream API base URL |
 | `switchThreshold` | Quota utilization (0–1) at which to switch accounts |
 
+### Account selection
+
+`selectionStrategy` chooses how a new or rebound session picks its account:
+
+- `soonest-reset` (default): among usable accounts with weekly headroom, prefer the one whose 7-day window resets first. Accounts whose resets fall within `weeklyTieSec` of the earliest form one tier; inside the tier the account with the fewest warm sessions, then the fewest in-flight requests, wins. When no account has headroom, the proxy falls back to `pace`. A session without a session id stays on its account until that account loses headroom or another account resets more than `weeklyTieSec` sooner. A warm session is rebound only when its account lost headroom and another account with headroom can serve it.
+- `pace`: the pace-to-weekly-line controller described below.
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `selectionStrategy` | `soonest-reset` | `soonest-reset` or `pace`. An unknown value logs a warning and uses `soonest-reset` |
+| `weeklyMinHeadroom` | `0.05` | An account whose 7-day utilization is above `1 - weeklyMinHeadroom` has no weekly headroom |
+| `weeklyTieSec` | `3600` | 7-day resets within this many seconds of the earliest count as a tie |
+
+`GET /teamclaude/capacity` (and `/teamclaude/status`) reports the pool view as `capacity.weekly`: `state` (`ok`, or `unknown` while any live OAuth account has no observed 7-day reset), `minHeadroom`, `eligible`, `eligibleAll`, `soonestResetMs`, `soonestAccount` and `utilization`.
+
 ## How It Works
 
 1. Claude Code connects to the local proxy instead of `api.anthropic.com`

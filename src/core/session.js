@@ -6,6 +6,10 @@
 //   • cache-affinity: a session sticks to one account (warm prompt cache) until a
 //     blocker, the idle window, or being far past its weekly line — covered by
 //     session-routing.test, pace-controller.test.
+//   • soonest-reset (mgr.selectionStrategy 'soonest-reset'): "far past the weekly
+//     line" becomes "bound account lost weekly headroom AND the picker would serve
+//     this request from another account with headroom" (probed lazily, only after
+//     the cheaper stick checks pass) — covered by soonest-reset.test.
 //   • summaries: sessionBindingSummary / sessionAggregate feed the live dashboard —
 //     covered by fleet.test, tree.test, deck-snapshot.test.
 
@@ -38,15 +42,24 @@ export function getAccountForSession(mgr, sessionId, opts = {}) {
     // Stay put while warm AND safe AND not far past the weekly line. Rebind on a
     // blocker / hard-cap, or being far over the weekly line (cache yields ONLY then;
     // normal over-pace never churns a warm session).
-    const farOverLine = acct ? mgr._paceGap(acct) < -mgr.farOverLineThreshold : false;
+    // Evaluated last (lazily) in the stick condition below: under soonest-reset it
+    // may probe the picker, which only matters when every cheaper check passes.
+    const farOverLine = () => {
+      if (mgr.selectionStrategy === 'soonest-reset') {
+        if (mgr._weeklyHeadroom(acct)) return false;
+        const c = mgr._pickAccountForBinding(opts);
+        return !!c && c !== acct && mgr._weeklyHeadroom(c);
+      }
+      return mgr._paceGap(acct) < -mgr.farOverLineThreshold;
+    };
     // A premium-tier request on a premium-capped bound account must rebind, else
     // every premium request on it would 429. Premium = executor OR nested advisor
     // model (DL-2841). Non-premium requests keep the binding.
     const premiumMiss = mgr._premiumRequested(opts) && mgr._premiumRejected(acct);
     const excluded = !!(excludeIndexes && excludeIndexes.has(b.index));
     if (acct && warm && !mgr._isBlocked(acct) && !mgr._atHardLimit(acct)
-        && !farOverLine
-        && !mgr._apikeyShouldYield(acct) && !premiumMiss && !excluded) {
+        && !mgr._apikeyShouldYield(acct) && !premiumMiss && !excluded
+        && !farOverLine()) {
       b.lastUsedAt = now;
       return acct;
     }

@@ -9,6 +9,48 @@ import { resolveLogDir, appendOpLog, pruneOldLogs, setLogRetentionHours } from '
 import { BUILD } from '../../version.js';
 import { argValue, resolveAccounts, findConfigAccount, syncAccountsFromDisk } from '../shared.js';
 import { signalShutdown, SHUTDOWN_DRAIN_MS } from '../../http/forward.js';
+import { selectionStrategyFrom } from '../../core/weekly.js';
+
+// Map the config to AccountManager opts. Exported for tests; no side effects.
+// Returns { opts, warning }: warning is non-null when config.selectionStrategy
+// is unknown (the caller logs it).
+export function buildManagerOpts(config) {
+  const { strategy, warning } = selectionStrategyFrom(config);
+  // D1DX (D-2179): capacity-aware routing — session-sticky + least-loaded selection,
+  // escalating 429 backoff, learned-cap capacity model. Defaults cover configs
+  // predating the keys.
+  const opts = {
+    // Account selection strategy: 'soonest-reset' (default) | 'pace'
+    selectionStrategy: strategy,
+    // Cache-affinity (selection)
+    cacheAffinityWindowSec: config.cacheAffinityWindowSec ?? 300,
+    bindingEvictSec: config.bindingEvictSec ?? 1800,
+    // Pace-to-weekly-line controller (D-2104, real-data rebuild)
+    farOverLineThreshold: config.farOverLineThreshold ?? 0.10, // rebind a warm session only when this far past its weekly line
+    rampTiers: config.rampTiers ?? undefined,                  // hours→weight ramp before 7d-reset (constructor default)
+    paceTieBand: config.paceTieBand ?? 0.10,                   // anti-dogpile: accounts within this of the best paceScore spread by load
+    maxInflightPerAccount: config.maxInflightPerAccount ?? 5,  // atomic in-flight cap per account — D-2236
+    maxSessionsPerAccount: config.maxSessionsPerAccount ?? 7,  // hard cap on bound warm sessions per account (instances limit) — D-2236
+    premiumModelPattern: config.premiumModelPattern ?? 'fable|mythos', // DL-2841: regex for the flagship/premium weekly tier (Anthropic's 7d_oi sub-axis) — a premium-capped account is skipped for these models only, stays usable for the rest
+    // DL-3563: Fable (7d_oi) reservation — a non-premium request avoids Fable-headroom
+    // accounts so their base-5h budget stays free to serve Fable. Bind-time; fallback-safe.
+    reserveFableHeadroom: config.reserveFableHeadroom ?? true,
+    fableReserveHeadroomFloor: config.fableReserveHeadroomFloor ?? 0.10,
+    // Soonest-weekly-reset selection: weekly headroom floor + reset tie window.
+    weeklyMinHeadroom: config.weeklyMinHeadroom ?? 0.05,
+    weeklyTieSec: config.weeklyTieSec ?? 3600,
+    // 429 handling — reactive-only bench
+    backoffSec: config.backoffSec ?? 60,           // all-throttled client retry-after floor
+    allThrottledCapSec: config.allThrottledCapSec ?? 600,
+    // Capacity model (reporting only)
+    capSoftCeiling: config.capSoftCeiling ?? 0.75,
+    softConcurrencyPerAccount: config.softConcurrencyPerAccount ?? 3,
+    // Ledger (observability)
+    ledgerRetentionHours: config.ledgerRetentionHours ?? 168,
+    ledgerSaveSec: config.ledgerSaveSec ?? 10,
+  };
+  return { opts, warning };
+}
 
 // ── server ──────────────────────────────────────────────────
 
@@ -35,34 +77,7 @@ export async function serverCommand() {
   }
 
   const threshold = config.switchThreshold || 0.98;
-  // D1DX (D-2179): capacity-aware routing — session-sticky + least-loaded selection,
-  // escalating 429 backoff, learned-cap capacity model. Defaults cover configs
-  // predating the keys.
-  const opts = {
-    // Cache-affinity (selection)
-    cacheAffinityWindowSec: config.cacheAffinityWindowSec ?? 300,
-    bindingEvictSec: config.bindingEvictSec ?? 1800,
-    // Pace-to-weekly-line controller (D-2104, real-data rebuild)
-    farOverLineThreshold: config.farOverLineThreshold ?? 0.10, // rebind a warm session only when this far past its weekly line
-    rampTiers: config.rampTiers ?? undefined,                  // hours→weight ramp before 7d-reset (constructor default)
-    paceTieBand: config.paceTieBand ?? 0.10,                   // anti-dogpile: accounts within this of the best paceScore spread by load
-    maxInflightPerAccount: config.maxInflightPerAccount ?? 5,  // atomic in-flight cap per account — D-2236
-    maxSessionsPerAccount: config.maxSessionsPerAccount ?? 7,  // hard cap on bound warm sessions per account (instances limit) — D-2236
-    premiumModelPattern: config.premiumModelPattern ?? 'fable|mythos', // DL-2841: regex for the flagship/premium weekly tier (Anthropic's 7d_oi sub-axis) — a premium-capped account is skipped for these models only, stays usable for the rest
-    // DL-3563: Fable (7d_oi) reservation — a non-premium request avoids Fable-headroom
-    // accounts so their base-5h budget stays free to serve Fable. Bind-time; fallback-safe.
-    reserveFableHeadroom: config.reserveFableHeadroom ?? true,
-    fableReserveHeadroomFloor: config.fableReserveHeadroomFloor ?? 0.10,
-    // 429 handling — reactive-only bench
-    backoffSec: config.backoffSec ?? 60,           // all-throttled client retry-after floor
-    allThrottledCapSec: config.allThrottledCapSec ?? 600,
-    // Capacity model (reporting only)
-    capSoftCeiling: config.capSoftCeiling ?? 0.75,
-    softConcurrencyPerAccount: config.softConcurrencyPerAccount ?? 3,
-    // Ledger (observability)
-    ledgerRetentionHours: config.ledgerRetentionHours ?? 168,
-    ledgerSaveSec: config.ledgerSaveSec ?? 10,
-  };
+  const { opts, warning: strategyWarning } = buildManagerOpts(config);
   const accountManager = new AccountManager(accounts, threshold, opts);
 
   // D1DX (D-1728 S6): durable per-issue usage ledger — load at startup so totals
@@ -213,6 +228,8 @@ export async function serverCommand() {
     console.log = (...a) => { appendOpLog(opLogDir, a.join(' ')); try { origLog(...a); } catch {} };
     console.error = (...a) => { appendOpLog(opLogDir, a.join(' ')); try { origErr(...a); } catch {} };
   }
+  // Logged after the tee above so the warning reaches the oplog file.
+  if (strategyWarning) console.error(`[TeamClaude] ${strategyWarning}`);
 
   // DL-2931: expose account reload to the ops surface (POST /teamclaude/accounts/
   // /reload). Built here at the composition root — the only layer that already

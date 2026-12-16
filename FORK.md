@@ -24,7 +24,7 @@ This fork is public. Do not commit host names, IP addresses, credentials, or any
 1. Every change to the gateway that we run ends up in `master`. A change that is not in `master` is not part of our TeamClaude.
 2. Start new work from `master`. Use a short-lived branch (for example `fix/account-bench`).
 3. When the work is done and tested, merge the branch into `master` and push it to `fork`.
-4. Do not deploy from a feature branch. Downstream runs the gateway directly from a local checkout of this repository (a node server). That checkout must stay on `master`.
+4. Do not deploy from a feature branch. Downstream deploys an export of a commit that is on `master`.
 5. Do not rewrite the history of `master` (no force push, no rebase of published commits).
 6. Run the gateway tests before you merge. The vendored request-shaping tree carries a drift test. Run it when you touch the vendor.
 7. Keep our patches small and separate from upstream code where you can.

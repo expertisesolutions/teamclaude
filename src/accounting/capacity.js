@@ -93,6 +93,8 @@ export function computeCapacity(mgr) {
   const slotHeadroom = Math.max(0, unconstrainedLive.length * mgr.softConcurrencyPerAccount - warmSessions);
   const soonestResetSec = benchedAll.length ? Math.min(...benchedAll.map(a => a.benchSec)) : 0;
 
+  const weekly = weeklyView(mgr, accounts, now);
+
   let verdict;
   if (live.length === 0) verdict = 'red';
   else if (benchedAll.length > 0 || slotHeadroom <= 1) verdict = 'yellow';
@@ -107,6 +109,43 @@ export function computeCapacity(mgr) {
     warmSessions,
     soonestResetSec,          // when the next benched account frees (RED scheduling)
     accounts,
+    weekly,                   // weekly pool view (soonest-reset routing; Bifrost reads it)
     at: new Date(now).toISOString(),
+  };
+}
+
+// Weekly pool view: mirrors the NON-premium picker set (core/selection.js
+// pickAccountForBinding) — live OAuth accounts, minus Fable-reserved ones with the
+// same empty-set fallback — then keeps the ones with weekly headroom. `rows` are
+// the capacity rows (same order/index as mgr.accounts); every predicate receives
+// the MANAGER account object. Routes through mgr._weekly* / mgr._isFableReserved
+// only (no core import). state 'unknown' when any live OAuth 7d reset is unseen.
+function weeklyView(mgr, rows, now) {
+  const live = [];
+  rows.forEach((row, i) => {
+    const a = mgr.accounts[i];
+    if (row.live === true && a && a.type !== 'apikey') live.push(a);
+  });
+  const state = live.some(a => a.quota?.unified7dReset == null) ? 'unknown' : 'ok';
+  let base = live;
+  if (mgr.reserveFableHeadroom) {
+    const nonReserved = base.filter(a => !mgr._isFableReserved(a));
+    base = nonReserved.length ? nonReserved : base;
+  }
+  const served = base.filter(a => mgr._weeklyHeadroom(a));
+  const eligibleAll = live.filter(a => mgr._weeklyHeadroom(a)).length;
+  let soonest = null;
+  for (const a of served) {                 // ties keep the lower index (first seen)
+    const r = a.quota?.unified7dReset;
+    if (r != null && r > now && (soonest == null || r < soonest.quota.unified7dReset)) soonest = a;
+  }
+  return {
+    state,
+    minHeadroom: mgr.weeklyMinHeadroom,
+    eligible: served.length,
+    eligibleAll,
+    soonestResetMs: soonest?.quota.unified7dReset ?? null,
+    soonestAccount: soonest?.name ?? null,
+    utilization: soonest?.quota.unified7d ?? null,
   };
 }
